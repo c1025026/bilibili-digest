@@ -1,0 +1,1797 @@
+/**
+ * BACKGROUND SERVICE WORKER
+ *
+ * This is the "brain" of the extension. It runs in the background and handles:
+ * 1. Opening the side panel when the user clicks the extension icon
+ * 2. Fetching Bilibili transcripts via Bilibili's official subtitle API
+ * 3. Calling DeepSeek to analyze the transcript
+ * 4. Sending results back to the side panel
+ *
+ * Think of it like a backend server — it does the heavy lifting
+ * so the UI (side panel) can stay fast and responsive.
+ */
+
+// Import safe defaults and validation helpers. Secret keys live in
+// chrome.storage.local and are never part of the extension source.
+importScripts("settings.js");
+
+const DEBUG = false;
+const AI_PROVIDER_IDLE_TIMEOUT_MS = 50_000;
+const AI_PROVIDER_HARD_TIMEOUT_MS = 120_000;
+const AI_PROVIDER_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+// Safety bounds for per-chapter key points in the mind map. These are
+// anti-abuse ceilings only: the model is told to decide how many points a
+// chapter genuinely needs, and normal outputs never approach these limits.
+const ANALYSIS_KEY_POINTS_MAX_PER_CHAPTER = 30;
+const ANALYSIS_KEY_POINT_MAX_LENGTH = 200;
+const debugLog = (...args) => {
+  if (DEBUG) console.log(...args);
+};
+
+// Prevent the Bilibili content script from reading API keys or cached data.
+// Side panel, options, and service-worker contexts remain trusted.
+chrome.storage.local
+  .setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })
+  .catch((error) =>
+    console.warn("[Bilibili Digest] Could not restrict storage access:", error),
+  );
+
+async function getSettings() {
+  const stored = await chrome.storage.local.get(YTD_SETTINGS.STORAGE_KEY);
+  return YTD_SETTINGS.normalize(stored[YTD_SETTINGS.STORAGE_KEY]);
+}
+
+const promptFileCache = new Map();
+
+async function loadPromptSection(fileName, heading, variables = {}) {
+  let markdown = promptFileCache.get(fileName);
+  if (!markdown) {
+    const response = await fetch(chrome.runtime.getURL(`prompts/${fileName}`));
+    if (!response.ok) {
+      throw new Error(`Could not load prompt file: ${fileName}`);
+    }
+    markdown = await response.text();
+    promptFileCache.set(fileName, markdown);
+  }
+
+  const marker = `## ${heading}`;
+  const markerIndex = markdown.indexOf(marker);
+  if (markerIndex === -1) {
+    throw new Error(`Prompt section not found: ${fileName}#${heading}`);
+  }
+  const sectionStart = markerIndex + marker.length;
+  const nextSection = markdown.indexOf("\n## ", sectionStart);
+  const section = markdown.slice(
+    sectionStart,
+    nextSection === -1 ? markdown.length : nextSection,
+  );
+  const fenceMatch = section.match(/```(?:[A-Za-z0-9_-]+)?\n([\s\S]*?)\n```/);
+  if (!fenceMatch) {
+    throw new Error(`Prompt section not found: ${fileName}#${heading}`);
+  }
+
+  let prompt = fenceMatch[1];
+  for (const [key, value] of Object.entries(variables)) {
+    prompt = prompt.split(`{${key}}`).join(String(value ?? ""));
+  }
+  return prompt;
+}
+
+async function requestAiCompletion({
+  messages,
+  maxTokens,
+  temperature,
+  responseFormat,
+}) {
+  const settings = await getSettings();
+  if (!settings.aiApiKey) {
+    const error = new Error(
+      "DeepSeek API key not configured. Open Bilibili Digest Settings.",
+    );
+    error.code = "NO_AI_KEY";
+    throw error;
+  }
+  const body = {
+    model: settings.aiModel,
+    max_tokens: maxTokens,
+    messages,
+  };
+  if (typeof temperature === "number") body.temperature = temperature;
+  if (responseFormat) {
+    body.response_format = responseFormat;
+  }
+  // Product features need bounded, predictable latency rather than reasoning traces.
+  body.thinking = { type: "disabled" };
+
+  const controller = new AbortController();
+  let timeoutKind = "";
+  let idleTimeoutId;
+  let hardTimeoutId;
+  const abortForTimeout = (kind) => {
+    if (controller.signal.aborted) return;
+    timeoutKind = kind;
+    controller.abort();
+  };
+  const resetIdleTimeout = () => {
+    clearTimeout(idleTimeoutId);
+    idleTimeoutId = setTimeout(
+      () => abortForTimeout("idle"),
+      AI_PROVIDER_IDLE_TIMEOUT_MS,
+    );
+  };
+
+  hardTimeoutId = setTimeout(
+    () => abortForTimeout("hard"),
+    AI_PROVIDER_HARD_TIMEOUT_MS,
+  );
+  resetIdleTimeout();
+  try {
+    const response = await fetch(
+      YTD_SETTINGS.chatCompletionsUrl(),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${settings.aiApiKey}`,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      },
+    );
+    // Receiving headers proves DeepSeek is still making progress. DeepSeek
+    // may then send blank-line body chunks while a non-streaming request queues.
+    resetIdleTimeout();
+
+    const data = await readBoundedAiResponse(response, resetIdleTimeout);
+    if (!response.ok) {
+      const errorData = data && typeof data === "object" ? data : {};
+      const error = new Error(
+        errorData.error?.message ||
+          errorData.message ||
+          `DeepSeek error: ${response.status}`,
+      );
+      error.status = response.status;
+      throw error;
+    }
+
+    const text = data.choices?.[0]?.message?.content;
+    if (typeof text !== "string" || !text.trim()) {
+      const error = new Error("DeepSeek returned an empty response.");
+      error.code = "EMPTY_AI_RESPONSE";
+      throw error;
+    }
+
+    return { text, settings };
+  } catch (error) {
+    if (timeoutKind === "idle") {
+      const timeoutError = new Error(
+        "DeepSeek request was inactive for 50 seconds. Please Retry.",
+      );
+      timeoutError.code = "AI_IDLE_TIMEOUT";
+      throw timeoutError;
+    }
+    if (timeoutKind === "hard") {
+      const timeoutError = new Error(
+        "DeepSeek request exceeded the 120-second limit. Please Retry.",
+      );
+      timeoutError.code = "AI_HARD_TIMEOUT";
+      throw timeoutError;
+    }
+    throw error;
+  } finally {
+    clearTimeout(idleTimeoutId);
+    clearTimeout(hardTimeoutId);
+  }
+}
+
+async function readBoundedAiResponse(response, onActivity) {
+  const reader = response.body?.getReader?.();
+  if (reader) {
+    const decoder = new TextDecoder();
+    let responseText = "";
+    let responseBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      // Every received chunk is activity, including DeepSeek's blank lines.
+      onActivity();
+      const byteLength = value?.byteLength ?? 0;
+      responseBytes += byteLength;
+      if (responseBytes > AI_PROVIDER_MAX_RESPONSE_BYTES) {
+        await reader.cancel?.().catch(() => {});
+        const error = new Error("DeepSeek response exceeded the 2 MiB limit.");
+        error.code = "AI_RESPONSE_TOO_LARGE";
+        throw error;
+      }
+      responseText += decoder.decode(value, { stream: true });
+    }
+    responseText += decoder.decode();
+    return JSON.parse(responseText.trimStart());
+  }
+
+  // Some fetch implementations do not expose a readable stream. Preserve a
+  // bounded body read for that case.
+  if (typeof response.text === "function") {
+    const responseText = await response.text();
+    onActivity();
+    const byteLength = new TextEncoder().encode(responseText).byteLength;
+    if (byteLength > AI_PROVIDER_MAX_RESPONSE_BYTES) {
+      const error = new Error("DeepSeek response exceeded the 2 MiB limit.");
+      error.code = "AI_RESPONSE_TOO_LARGE";
+      throw error;
+    }
+    return JSON.parse(responseText.trimStart());
+  }
+
+  // Legacy/test fetch shims may expose only json(). The hard and idle timers
+  // still bound this fallback even though chunk-level activity is unavailable.
+  const data = await response.json();
+  onActivity();
+  return data;
+}
+
+// ============================================================
+// SIDE PANEL SETUP
+// ============================================================
+
+/**
+ * When the user clicks the extension icon, open the side panel.
+ * Chrome's Side Panel API lets us show a persistent panel alongside the page.
+ */
+chrome.action.onClicked.addListener((tab) => {
+  // Re-enable + open without awaiting — preserves user gesture context
+  chrome.sidePanel.setOptions({
+    tabId: tab.id,
+    path: "sidepanel.html",
+    enabled: true,
+  });
+  chrome.sidePanel.open({ tabId: tab.id });
+});
+
+/**
+ * Allow the side panel to open on any page, but it's designed for Bilibili
+ * video pages.
+ */
+chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+
+chrome.runtime.onInstalled.addListener(({ reason }) => {
+  if (reason === "install") chrome.runtime.openOptionsPage();
+});
+
+/**
+ * Keep the side panel scoped to Bilibili video tabs only.
+ *
+ * Chrome side panels are "global" by default: once opened, the panel follows
+ * you to every tab. To make Bilibili Digest behave like a Bilibili-only tool, we
+ * enable the panel on Bilibili video tabs and disable it everywhere else. Disabling
+ * on a tab makes Chrome hide/close the panel for that tab, so it never lingers
+ * on a new tab or some other website.
+ *
+ * We have to react to BOTH things that can change "what tab you're looking at":
+ *   - onUpdated: the current tab navigates to a new URL
+ *   - onActivated: you switch to (or open) a different tab
+ * The original code only handled onUpdated, which is why the panel stayed
+ * visible when switching to an already-loaded non-Bilibili tab.
+ */
+function updatePanelForTab(tabId, url) {
+  const isBilibili = (url || "").startsWith("https://www.bilibili.com/video/");
+  // setOptions can reject if the tab just closed — ignore that harmlessly.
+  chrome.sidePanel
+    .setOptions({ tabId, path: "sidepanel.html", enabled: isBilibili })
+    .catch(() => {});
+}
+
+// A tab navigated to a new URL.
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (!changeInfo.url) return; // ignore title/favicon-only updates
+  updatePanelForTab(tabId, changeInfo.url);
+});
+
+// The user switched to a different tab (or opened a new one).
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    updatePanelForTab(tabId, tab.url);
+  } catch (e) {
+    // Tab vanished before we could read it — nothing to do.
+  }
+});
+
+// ============================================================
+// MESSAGE HANDLING
+// ============================================================
+
+/**
+ * Listen for messages from the side panel and content script.
+ * This is like a switchboard — different "actions" trigger different handlers.
+ */
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // We need to return true to indicate we'll respond asynchronously
+  if (message.action === "fetchTranscript") {
+    handleFetchTranscript(message.bvid, message.p)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ error: err.message }));
+    return true; // Keep the message channel open for async response
+  }
+
+  if (message.action === "analyzeTranscript") {
+    // Pass video duration to help the AI validate timestamps
+    handleAnalyzeTranscript(
+      message.transcriptText,
+      message.videoTitle,
+      message.channelName,
+      message.videoDescription,
+      message.videoDuration,
+    )
+      .then(sendResponse)
+      .catch((err) => sendResponse({ error: err.message }));
+    return true;
+  }
+
+  if (message.action === "explainSelection") {
+    // Explain selected text using DeepSeek.
+    handleExplainSelection(
+      message.selectedText,
+      message.transcriptContext,
+      message.videoTitle,
+    )
+      .then(sendResponse)
+      .catch((err) => sendResponse({ error: err.message }));
+    return true;
+  }
+
+  if (message.action === "saveNote") {
+    // Save a note at the current timestamp
+    handleSaveNote(
+      message.videoId,
+      message.timestamp,
+      message.videoTitle,
+      message.channelName,
+      message.bvid,
+      message.p,
+    )
+      .then(sendResponse)
+      .catch((err) => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (message.action === "getNotes") {
+    // Get all saved notes
+    handleGetNotes(message.videoId)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (message.action === "deleteNote") {
+    // Delete a specific note
+    handleDeleteNote(message.noteId)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (message.action === "getVideoInfo") {
+    handleGetVideoInfo(message.bvid, message.p)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ error: err.message }));
+    return true;
+  }
+
+  // Translation: send content to DeepSeek.
+  if (message.action === "translateContent") {
+    handleTranslateContent(
+      message.content,
+      message.contentType,
+      message.targetLanguage,
+      message.videoTitle,
+    )
+      .then(sendResponse)
+      .catch((err) => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (message.action === "checkConfig") {
+    getSettings()
+      .then((settings) =>
+        sendResponse({
+          hasAiKey: !!settings.aiApiKey,
+        }),
+      )
+      .catch((error) => sendResponse({ error: error.message }));
+    return true;
+  }
+
+  if (message.action === "openOptions") {
+    chrome.runtime.openOptionsPage();
+    sendResponse({ success: true });
+    return false;
+  }
+
+  if (message.action === "openSidePanel") {
+    const tabId = sender.tab?.id;
+    debugLog("[Bilibili Digest BG] openSidePanel requested from tab:", tabId);
+
+    // Re-enable the panel (it may have been disabled by auto-close) and open it.
+    // IMPORTANT: we call setOptions + open synchronously (no await between them)
+    // to preserve the user gesture context. Chrome requires sidePanel.open()
+    // to be called within a user gesture — awaiting anything first can expire it.
+    if (tabId) {
+      chrome.sidePanel.setOptions({
+        tabId,
+        path: "sidepanel.html",
+        enabled: true,
+      });
+      chrome.sidePanel
+        .open({ tabId })
+        .then(() => {
+          // Broadcast to side panel to start digest (in case it's already open)
+          setTimeout(() => {
+            chrome.runtime
+              .sendMessage({ action: "startDigestFromButton" })
+              .catch(() => {});
+          }, 300);
+        })
+        .catch((err) => {
+          console.error("[Bilibili Digest BG] openSidePanel error:", err);
+        });
+    } else {
+      // Fallback: find the active tab
+      chrome.tabs
+        .query({ active: true, lastFocusedWindow: true })
+        .then((tabs) => {
+          if (tabs[0]) {
+            chrome.sidePanel.setOptions({
+              tabId: tabs[0].id,
+              path: "sidepanel.html",
+              enabled: true,
+            });
+            chrome.sidePanel.open({ tabId: tabs[0].id }).catch((err) => {
+              console.error(
+                "[Bilibili Digest BG] openSidePanel fallback error:",
+                err,
+              );
+            });
+          }
+        });
+    }
+
+    sendResponse({ success: true });
+    return false;
+  }
+
+  // Relay messages from side panel to content script
+  if (message.action === "relayToContent") {
+    debugLog("[Bilibili Digest BG] Relay request:", message.payload?.action);
+    (async () => {
+      try {
+        // Query specifically for Bilibili video tabs to avoid side panel
+        // context issues. Try multiple query strategies to find the right tab.
+        let tabs = await chrome.tabs.query({
+          active: true,
+          lastFocusedWindow: true,
+        });
+        debugLog(
+          "[Bilibili Digest BG] Active tab in last focused window:",
+          tabs.length,
+          tabs[0]?.url,
+        );
+
+        // If no Bilibili video tab found, try broader query
+        if (
+          !tabs[0] ||
+          !tabs[0].url?.startsWith("https://www.bilibili.com/video/")
+        ) {
+          tabs = await chrome.tabs.query({
+            url: "https://www.bilibili.com/video/*",
+            active: true,
+          });
+          debugLog("[Bilibili Digest BG] Active Bilibili tabs:", tabs.length);
+        }
+
+        // Still nothing? Try any Bilibili video tab
+        if (!tabs[0]) {
+          tabs = await chrome.tabs.query({
+            url: "https://www.bilibili.com/video/*",
+          });
+          debugLog("[Bilibili Digest BG] Any Bilibili tabs:", tabs.length);
+        }
+
+        if (tabs[0]) {
+          debugLog(
+            "[Bilibili Digest BG] Sending to tab:",
+            tabs[0].id,
+            "URL:",
+            tabs[0].url,
+          );
+          let response = await chrome.tabs.sendMessage(
+            tabs[0].id,
+            message.payload,
+          );
+
+          debugLog("[Bilibili Digest BG] Got response from content:", response);
+          sendResponse({ success: true, response });
+        } else {
+          debugLog("[Bilibili Digest BG] No Bilibili video tab found");
+          sendResponse({ success: false, error: "No Bilibili video tab found" });
+        }
+      } catch (err) {
+        console.error("[Bilibili Digest BG] Relay error:", err.message);
+        sendResponse({ success: false, error: err.message });
+      }
+    })();
+    return true; // Keep channel open for async response
+  }
+});
+
+// ============================================================
+// BILIBILI OFFICIAL SUBTITLE FETCHING
+// ============================================================
+
+const BILIBILI_SUBTITLE_API = "https://api.bilibili.com/x/player/wbi/v2";
+const BILIBILI_VIEW_API = "https://api.bilibili.com/x/web-interface/view";
+const BILIBILI_NAV_API = "https://api.bilibili.com/x/web-interface/nav";
+
+/**
+ * Bilibili's public WBI signing mixin-key permutation table.
+ */
+const BILIBILI_WBI_MIXIN_KEY_TABLE = [
+  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+  33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
+  61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11,
+  36, 20, 34, 44, 52,
+];
+
+/** Compact MD5 implementation (WebCrypto does not expose MD5). */
+function md5(input) {
+  const bytes = Array.from(new TextEncoder().encode(String(input)));
+  const originalBits = bytes.length * 8;
+  const padded = bytes.slice();
+  padded.push(0x80);
+  while (padded.length % 64 !== 56) padded.push(0);
+  const lowBits = originalBits >>> 0;
+  const highBits = Math.floor(originalBits / 0x100000000) >>> 0;
+  for (let i = 0; i < 4; i++) padded.push((lowBits >>> (i * 8)) & 0xff);
+  for (let i = 0; i < 4; i++) padded.push((highBits >>> (i * 8)) & 0xff);
+
+  const shifts = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  ];
+  const constants = [];
+  for (let i = 0; i < 64; i++) {
+    constants.push(Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0);
+  }
+
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+  const add = (x, y) => (x + y) >>> 0;
+  const rotl = (x, c) => ((x << c) | (x >>> (32 - c))) >>> 0;
+
+  for (let i = 0; i < padded.length; i += 64) {
+    const words = [];
+    for (let j = 0; j < 16; j++) {
+      const offset = i + j * 4;
+      words[j] =
+        (padded[offset] |
+          (padded[offset + 1] << 8) |
+          (padded[offset + 2] << 16) |
+          (padded[offset + 3] << 24)) >>>
+        0;
+    }
+    let A = a0;
+    let B = b0;
+    let C = c0;
+    let D = d0;
+    for (let j = 0; j < 64; j++) {
+      let F;
+      let g;
+      if (j < 16) {
+        F = (B & C) | (~B & D);
+        g = j;
+      } else if (j < 32) {
+        F = (D & B) | (~D & C);
+        g = (5 * j + 1) % 16;
+      } else if (j < 48) {
+        F = B ^ C ^ D;
+        g = (3 * j + 5) % 16;
+      } else {
+        F = C ^ (B | ~D);
+        g = (7 * j) % 16;
+      }
+      const tmp = D;
+      D = C;
+      C = B;
+      B = add(B, rotl(add(add(A, F), add(constants[j], words[g])), shifts[j]));
+      A = tmp;
+    }
+    a0 = add(a0, A);
+    b0 = add(b0, B);
+    c0 = add(c0, C);
+    d0 = add(d0, D);
+  }
+
+  const hexWord = (n) =>
+    (n & 0xff).toString(16).padStart(2, "0") +
+    ((n >>> 8) & 0xff).toString(16).padStart(2, "0") +
+    ((n >>> 16) & 0xff).toString(16).padStart(2, "0") +
+    ((n >>> 24) & 0xff).toString(16).padStart(2, "0");
+  return hexWord(a0) + hexWord(b0) + hexWord(c0) + hexWord(d0);
+}
+
+function deriveMixinKey(imgKey, subKey) {
+  const raw = `${imgKey}${subKey}`;
+  let mixinKey = "";
+  for (const index of BILIBILI_WBI_MIXIN_KEY_TABLE) {
+    mixinKey += raw[index] || "";
+  }
+  return mixinKey.slice(0, 32);
+}
+
+function signWbiWithKey(params, mixinKey) {
+  const signed = {
+    ...params,
+    wts: String(Math.floor(Date.now() / 1000)),
+  };
+  const query = Object.keys(signed)
+    .sort()
+    .map(
+      (key) => `${encodeURIComponent(key)}=${encodeURIComponent(signed[key])}`,
+    )
+    .join("&");
+  return { ...signed, w_rid: md5(`${query}${mixinKey}`) };
+}
+
+let wbiKeyCache = { mixinKey: "", fetchedAt: 0 };
+const WBI_KEY_TTL_MS = 24 * 60 * 60 * 1000;
+
+async function getWbiMixinKey() {
+  if (
+    wbiKeyCache.mixinKey &&
+    Date.now() - wbiKeyCache.fetchedAt < WBI_KEY_TTL_MS
+  ) {
+    return wbiKeyCache.mixinKey;
+  }
+  const response = await fetch(BILIBILI_NAV_API, { credentials: "include" });
+  if (!response.ok) {
+    throw new Error(`Bilibili WBI key request failed: ${response.status}`);
+  }
+  const data = await response.json();
+  const imgUrl = data?.data?.wbi_img?.img_url || "";
+  const subUrl = data?.data?.wbi_img?.sub_url || "";
+  const imgKey = (imgUrl.match(/([^/]+)\.png$/) || [])[1] || "";
+  const subKey = (subUrl.match(/([^/]+)\.png$/) || [])[1] || "";
+  if (!imgKey || !subKey) {
+    throw new Error("Bilibili WBI keys are unavailable.");
+  }
+  wbiKeyCache = {
+    mixinKey: deriveMixinKey(imgKey, subKey),
+    fetchedAt: Date.now(),
+  };
+  return wbiKeyCache.mixinKey;
+}
+
+const bilibiliVideoMetaCache = new Map();
+
+async function getBilibiliVideoMeta(bvid) {
+  const cached = bilibiliVideoMetaCache.get(bvid);
+  if (cached) return cached;
+
+  const response = await fetch(
+    `${BILIBILI_VIEW_API}?bvid=${encodeURIComponent(bvid)}`,
+    { credentials: "include" },
+  );
+  if (!response.ok) {
+    throw new Error(`Bilibili video info request failed: ${response.status}`);
+  }
+  const data = await response.json();
+  if (data.code !== 0 || !data.data) {
+    throw new Error(data.message || `Bilibili video info error: ${data.code}`);
+  }
+  const info = {
+    title: data.data.title || "",
+    ownerName: data.data.owner?.name || "",
+    description: data.data.desc || "",
+    duration: Number(data.data.duration) || 0,
+    pages: (Array.isArray(data.data.pages) ? data.data.pages : []).map(
+      (page) => ({
+        cid: Number(page.cid) || 0,
+        page: Number(page.page) || 1,
+        duration: Number(page.duration) || 0,
+        part: page.part || "",
+      }),
+    ),
+  };
+  bilibiliVideoMetaCache.set(bvid, info);
+  return info;
+}
+
+/**
+ * Picks the best subtitle track. Manual Simplified Chinese wins, then
+ * AI-generated Chinese, then other Chinese variants, then English.
+ */
+function pickSubtitleTrack(subtitles) {
+  if (!Array.isArray(subtitles)) return null;
+  const candidates = subtitles.filter(
+    (track) =>
+      track &&
+      typeof track.subtitle_url === "string" &&
+      track.subtitle_url.length > 0,
+  );
+  if (!candidates.length) return null;
+
+  const score = (lan) => {
+    const normalized = String(lan || "").toLowerCase();
+    if (/^zh[-_]?(cn|hans)/.test(normalized)) return 4;
+    if (normalized.startsWith("ai-zh") || normalized === "zh") return 3;
+    if (normalized.startsWith("zh")) return 2;
+    if (normalized.startsWith("en")) return 1;
+    return 0;
+  };
+  return [...candidates].sort((a, b) => score(b.lan) - score(a.lan))[0];
+}
+
+async function fetchBilibiliSubtitleList(bvid, cid, retry = true) {
+  const mixinKey = await getWbiMixinKey();
+  const signed = signWbiWithKey({ bvid, cid }, mixinKey);
+  const query = Object.keys(signed)
+    .sort()
+    .map(
+      (key) => `${encodeURIComponent(key)}=${encodeURIComponent(signed[key])}`,
+    )
+    .join("&");
+  const response = await fetch(`${BILIBILI_SUBTITLE_API}?${query}`, {
+    credentials: "include",
+  });
+  if (!response.ok) {
+    throw new Error(`Bilibili subtitle request failed: ${response.status}`);
+  }
+  const data = await response.json();
+
+  if (data.code === -403 && retry) {
+    wbiKeyCache = { mixinKey: "", fetchedAt: 0 };
+    return fetchBilibiliSubtitleList(bvid, cid, false);
+  }
+  if (data.code === -101 || data.code === -352) {
+    return {
+      success: false,
+      error: "NEED_LOGIN",
+      message: "该视频需要登录 B 站账号才能获取字幕，请先在浏览器中登录 B 站。",
+    };
+  }
+  if (data.code !== 0) {
+    return {
+      success: false,
+      error: "BILIBILI_API_ERROR",
+      message: data.message || `Bilibili API error: ${data.code}`,
+    };
+  }
+
+  const subtitles = Array.isArray(data.data?.subtitle?.subtitles)
+    ? data.data.subtitle.subtitles
+    : [];
+  const track = pickSubtitleTrack(subtitles);
+  if (!track) {
+    return {
+      success: false,
+      error: "NO_TRANSCRIPT",
+      message: "该视频没有官方字幕，无法生成摘要。",
+    };
+  }
+  return { success: true, track };
+}
+
+async function fetchBilibiliSubtitleJson(subtitleUrl) {
+  const fullUrl = subtitleUrl.startsWith("//")
+    ? `https:${subtitleUrl}`
+    : subtitleUrl;
+  const response = await fetch(fullUrl, { credentials: "include" });
+  if (!response.ok) {
+    throw new Error(`Bilibili subtitle file request failed: ${response.status}`);
+  }
+  const data = await response.json();
+  return { success: true, body: Array.isArray(data?.body) ? data.body : [] };
+}
+
+/** Strips Bilibili subtitle formatting that the panel renderer does not keep. */
+function cleanBilibiliSubtitleContent(content) {
+  return String(content || "")
+    .replace(/<rt>[\s\S]*?<\/rt>/gi, "")
+    .replace(/<\/?ruby>/gi, "")
+    .replace(/<br\s*\/?>/gi, " ")
+    .trim();
+}
+
+/**
+ * Converts Bilibili subtitle JSON ({ body: [{ from, to, content }] }) into the
+ * internal transcript shape { text, start, duration, language }.
+ */
+function normalizeBilibiliSubtitleBody(body, language) {
+  const transcript = [];
+  let transcriptTextPlain = "";
+  let transcriptTextTimestamped = "";
+
+  if (Array.isArray(body)) {
+    for (const entry of body) {
+      const text = cleanBilibiliSubtitleContent(entry?.content);
+      if (!text) continue;
+      const startSeconds = Math.max(0, Math.floor(Number(entry.from) || 0));
+      const endSeconds = Math.max(
+        startSeconds + 1,
+        Math.floor(Number(entry.to) || startSeconds + 1),
+      );
+      const minutes = Math.floor(startSeconds / 60);
+      const seconds = startSeconds % 60;
+      const timestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
+
+      transcript.push({
+        text,
+        start: startSeconds,
+        duration: endSeconds - startSeconds,
+        language: language || null,
+      });
+      transcriptTextPlain += text + " ";
+      transcriptTextTimestamped += `[${timestamp}] ${text}\n`;
+    }
+  }
+
+  return {
+    transcript,
+    transcriptText: transcriptTextPlain.trim(),
+    transcriptTextTimestamped: transcriptTextTimestamped.trim(),
+  };
+}
+
+/**
+ * Fetches the transcript for a Bilibili video using Bilibili's official
+ * subtitle APIs (no external key required).
+ *
+ * @param {string} bvid - The BV id (e.g., "BV1xx411c7mD")
+ * @param {number} p - The multi-part index (default 1)
+ * @returns {Object} - { success, transcript, transcriptText, language, ... }
+ */
+async function handleFetchTranscript(bvid, p) {
+  try {
+    const part = Number(p) || 1;
+    const meta = await getBilibiliVideoMeta(bvid);
+    const page = meta.pages[part - 1] || meta.pages[0];
+    if (!page || !page.cid) {
+      return {
+        success: false,
+        error: "NO_VIDEO",
+        message: "无法解析该视频的分P信息。",
+      };
+    }
+
+    const subtitleResult = await fetchBilibiliSubtitleList(bvid, page.cid);
+    if (!subtitleResult.success) return subtitleResult;
+
+    const jsonResult = await fetchBilibiliSubtitleJson(
+      subtitleResult.track.subtitle_url,
+    );
+    if (!jsonResult.success) return jsonResult;
+
+    const normalized = normalizeBilibiliSubtitleBody(
+      jsonResult.body,
+      subtitleResult.track.lan,
+    );
+    if (normalized.transcript.length === 0) {
+      return {
+        success: false,
+        error: "EMPTY_TRANSCRIPT",
+        message: "该视频的字幕内容为空。",
+      };
+    }
+
+    return {
+      success: true,
+      transcript: normalized.transcript,
+      transcriptText: normalized.transcriptText,
+      transcriptTextTimestamped: normalized.transcriptTextTimestamped,
+      language: subtitleResult.track.lan || null,
+      videoTitle: meta.title,
+      channelName: meta.ownerName,
+      videoDescription: meta.description,
+      videoDuration: page.duration || meta.duration || 0,
+      cid: page.cid,
+    };
+  } catch (error) {
+    console.error("[Bilibili Digest] Transcript fetch error:", error);
+    return {
+      success: false,
+      error: error.message || "Failed to fetch transcript",
+    };
+  }
+}
+
+// ============================================================
+// JSON HELPER
+// ============================================================
+
+/**
+ * Parses JSON returned by an LLM, tolerating the small mistakes they sometimes
+ * make. Some models occasionally emit a trailing
+ * comma before a ] or }, or wraps the JSON in prose / code fences. Plain
+ * JSON.parse throws on those, which is what caused the "Unexpected token ']'"
+ * error on the Overview tab. This function strips fences, isolates the outer
+ * JSON object, removes trailing commas, and only then parses.
+ *
+ * @param {string} text - The raw text from the model
+ * @returns {Object} - The parsed object (throws if still unparseable)
+ */
+function parseLooseJson(text) {
+  let cleaned = (text || "").trim();
+
+  // Strip ```json ... ``` style code fences
+  if (cleaned.startsWith("```")) {
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/i, "");
+  }
+
+  // Isolate the outermost { ... } in case the model added a sentence around it
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+  }
+
+  try {
+    return JSON.parse(cleaned);
+  } catch (firstError) {
+    // Most common LLM slip: a trailing comma right before a } or ].
+    // e.g. ["a", "b", ]  ->  ["a", "b" ]
+    const repaired = cleaned.replace(/,(\s*[}\]])/g, "$1");
+    return JSON.parse(repaired);
+  }
+}
+
+// ============================================================
+// DEEPSEEK ANALYSIS
+// ============================================================
+
+/**
+ * Sends the transcript to DeepSeek for analysis.
+ *
+ * The prompt asks the model to produce chapters covering the whole video
+ * and 3-5 key quotes with timestamps.
+ *
+ * @param {string} transcriptText - The full transcript as plain text
+ * @param {string} videoTitle - The video title
+ * @param {string} channelName - The channel name
+ * @returns {Object} - { success, analysis } or { success: false, error }
+ */
+async function handleAnalyzeTranscript(
+  transcriptText,
+  videoTitle,
+  channelName,
+  videoDescription,
+  videoDuration,
+) {
+  try {
+    const settings = await getSettings();
+    if (!settings.aiApiKey) {
+      return {
+        success: false,
+        error: "NO_AI_KEY",
+        message: "DeepSeek API key not configured. Open Bilibili Digest Settings.",
+      };
+    }
+
+    // Convert duration to MM:SS format for context
+    // The transcript text is already prefixed with [M:SS] markers. Its LAST
+    // marker is the most reliable signal of where the content actually ends —
+    // more trustworthy than the duration metadata, which is sometimes missing
+    // or wrong. We use the larger of (metadata duration, last transcript stamp).
+    let lastTranscriptSeconds = 0;
+    const stampMatches = transcriptText.match(/\[(\d+):(\d{2})\]/g) || [];
+    if (stampMatches.length) {
+      const last =
+        stampMatches[stampMatches.length - 1].match(/\[(\d+):(\d{2})\]/);
+      lastTranscriptSeconds = parseInt(last[1]) * 60 + parseInt(last[2]);
+    }
+
+    const effectiveSeconds = Math.max(
+      Math.floor(videoDuration || 0),
+      lastTranscriptSeconds,
+    );
+    const durationMinutes = Math.floor(effectiveSeconds / 60);
+    const durationSeconds = Math.floor(effectiveSeconds % 60);
+    const durationFormatted = `${durationMinutes}:${String(durationSeconds).padStart(2, "0")}`;
+    const maxTimestampSeconds = effectiveSeconds;
+
+    // The "last chapter must be after" threshold (75% in) forces the model to
+    // cover the WHOLE video instead of front-loading chapters near the start.
+    // We do NOT prescribe a chapter count — the model picks the natural splits.
+    const lateThresholdSeconds = Math.floor(effectiveSeconds * 0.75);
+    const lateThreshold = `${Math.floor(lateThresholdSeconds / 60)}:${String(
+      lateThresholdSeconds % 60,
+    ).padStart(2, "0")}`;
+
+    const promptVariables = {
+      durationFormatted,
+      lateThreshold,
+      maxTimestampSeconds,
+      videoTitle: videoTitle || "Unknown",
+      channelName: channelName || "Unknown",
+      videoDescription: videoDescription || "No description available",
+      transcriptText,
+    };
+    const systemPrompt = await loadPromptSection(
+      "analysis.md",
+      "System prompt",
+      promptVariables,
+    );
+    const userPrompt = await loadPromptSection(
+      "analysis.md",
+      "User prompt",
+      promptVariables,
+    );
+
+    debugLog("[Bilibili Digest] Requesting video analysis", settings.aiModel);
+    const { text: responseText } = await requestAiCompletion({
+      maxTokens: 8192,
+      responseFormat: { type: "json_object" },
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+    });
+
+    // Parse the JSON, tolerating trailing commas / stray prose
+    let analysis = parseLooseJson(responseText);
+
+    // Treat every model response as untrusted data. Rebuild the supported
+    // schema and derive display timestamps from validated numeric seconds.
+    analysis = validateAndFixTimestamps(analysis, maxTimestampSeconds);
+
+    return {
+      success: true,
+      analysis: analysis,
+    };
+  } catch (error) {
+    console.error("Analysis error:", error);
+    if (error.status === 401) {
+      return {
+        success: false,
+        error: "INVALID_AI_KEY",
+        message: "DeepSeek rejected the API key.",
+      };
+    }
+    if (error.status === 429) {
+      return {
+        success: false,
+        error: "RATE_LIMITED",
+        message: "DeepSeek rate-limited this request. Try again shortly.",
+      };
+    }
+    return {
+      success: false,
+      error: error.message || "Failed to analyze transcript",
+    };
+  }
+}
+
+/**
+ * Validates all timestamps in the analysis and fixes any that exceed video duration.
+ * This is a safety net to prevent hallucinated timestamps from reaching the UI.
+ *
+ * @param {Object} analysis - The parsed analysis from DeepSeek
+ * @param {number} maxSeconds - Maximum valid timestamp in seconds
+ * @returns {Object} - Analysis with validated timestamps
+ */
+function validateAndFixTimestamps(analysis, maxSeconds) {
+  const safeMax =
+    Number.isFinite(Number(maxSeconds)) && Number(maxSeconds) > 0
+      ? Number(maxSeconds)
+      : Number.MAX_SAFE_INTEGER;
+
+  // Helper to format seconds as MM:SS
+  const formatTimestamp = (seconds) => {
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.floor(seconds % 60);
+    return `${mins}:${String(secs).padStart(2, "0")}`;
+  };
+
+  const safeString = (value, maxLength) =>
+    typeof value === "string" ? value.trim().slice(0, maxLength) : "";
+  const safeSeconds = (value) => {
+    const seconds = Number(value);
+    if (!Number.isFinite(seconds) || seconds < 0 || seconds > safeMax) {
+      return null;
+    }
+    return Math.floor(seconds);
+  };
+
+  const chapters = (Array.isArray(analysis?.chapters) ? analysis.chapters : [])
+    .slice(0, 100)
+    .map((chapter) => {
+      const seconds = safeSeconds(chapter?.timestampSeconds);
+      const title = safeString(chapter?.title, 300);
+      if (seconds === null || !title) return null;
+      const keyPoints = (
+        Array.isArray(chapter?.keyPoints) ? chapter.keyPoints : []
+      )
+        .map((point) => safeString(point, ANALYSIS_KEY_POINT_MAX_LENGTH))
+        .filter(Boolean)
+        .slice(0, ANALYSIS_KEY_POINTS_MAX_PER_CHAPTER);
+      return {
+        title,
+        summary: safeString(chapter?.summary, 1500),
+        keyPoints,
+        timestampSeconds: seconds,
+        timestamp: formatTimestamp(seconds),
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.timestampSeconds - b.timestampSeconds);
+
+  const keyQuotes = (
+    Array.isArray(analysis?.keyQuotes) ? analysis.keyQuotes : []
+  )
+    .slice(0, 50)
+    .map((quote) => {
+      const seconds = safeSeconds(quote?.timestampSeconds);
+      const text = safeString(quote?.quote, 3000);
+      if (seconds === null || !text) return null;
+      return {
+        quote: text,
+        timestampSeconds: seconds,
+        timestamp: formatTimestamp(seconds),
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.timestampSeconds - b.timestampSeconds);
+
+  const keyMoments = (
+    Array.isArray(analysis?.keyMoments) ? analysis.keyMoments : []
+  )
+    .map(safeSeconds)
+    .filter((seconds) => seconds !== null)
+    .slice(0, 100);
+
+  return { chapters, keyQuotes, keyMoments };
+}
+
+// ============================================================
+// VIDEO INFO EXTRACTION
+// ============================================================
+
+/**
+ * Gets video info (title, UP ?, description) for a Bilibili video from the
+ * official view API. Also resolves the current multi-part's cid.
+ */
+async function handleGetVideoInfo(bvid, p) {
+  try {
+    const part = Number(p) || 1;
+    const meta = await getBilibiliVideoMeta(bvid);
+    const page = meta.pages[part - 1] || meta.pages[0];
+    return {
+      success: true,
+      title: meta.title,
+      channelName: meta.ownerName,
+      description: meta.description,
+      duration: page?.duration || meta.duration || 0,
+      cid: page?.cid || 0,
+      bvid,
+      p: part,
+    };
+  } catch (error) {
+    return {
+      success: false,
+      error: error.message || "Failed to load video info",
+    };
+  }
+}
+
+// ============================================================
+// EXPLAIN SELECTION
+// ============================================================
+
+/**
+ * Explains selected text using DeepSeek.
+ * Provides context, definitions, and clarification for complex terms.
+ *
+ * @param {string} selectedText - The text the user selected
+ * @param {string} transcriptContext - Surrounding transcript for context
+ * @param {string} videoTitle - Video title for additional context
+ * @returns {Object} - { success, explanation } or { success: false, error }
+ */
+// ============================================================
+// NOTE MANAGEMENT
+// ============================================================
+
+/**
+ * Saves a note at the current timestamp.
+ * Fetches the transcript if needed, finds the relevant line, and cleans it up.
+ */
+async function handleSaveNote(
+  videoId,
+  timestamp,
+  videoTitle,
+  channelName,
+  bvid,
+  p,
+) {
+  try {
+    const canonicalVideoBase = YTD_SETTINGS.canonicalBilibiliUrl(bvid, p);
+    const safeTimestamp = Math.max(0, Math.floor(Number(timestamp) || 0));
+
+    // First, try to get the transcript from the digest cache. The side panel
+    // saves digests to chrome.storage.LOCAL — this used to look in
+    // storage.session (the wrong store), so it missed every time and
+    // refetched the transcript on every saved note.
+    let transcript = null;
+    try {
+      const cached = await chrome.storage.local.get(`digest_${videoId}`);
+      if (cached[`digest_${videoId}`]?.transcript) {
+        transcript = cached[`digest_${videoId}`].transcript;
+        debugLog("[Bilibili Digest] Using cached transcript for note");
+      }
+    } catch (e) {
+      debugLog("[Bilibili Digest] No cached transcript, fetching...");
+    }
+
+    // If no cached transcript, fetch it
+    if (!transcript) {
+      const transcriptResult = await handleFetchTranscript(bvid, p);
+      if (!transcriptResult.success) {
+        return { success: false, error: "Could not fetch transcript" };
+      }
+      transcript = transcriptResult.transcript;
+    }
+
+    // Find the transcript line at the current timestamp
+    // Look for the line that contains this timestamp (or the closest one before)
+    let matchedLine = null;
+    let matchedIndex = 0;
+    let contextLines = [];
+    let beforeLine = null; // a few sentences before
+    let afterLine = null; // a few sentences after
+
+    for (let i = 0; i < transcript.length; i++) {
+      const line = transcript[i];
+      if (
+        line.start <= safeTimestamp &&
+        (!transcript[i + 1] || transcript[i + 1].start > safeTimestamp)
+      ) {
+        matchedLine = line;
+        matchedIndex = i;
+
+        // Build a buffer of 2 lines before and 4 lines after the target.
+        // This gives the model enough text to find a natural sentence boundary
+        // and complete a thought that spans multiple short caption chunks.
+        const beforeLines = [];
+        for (let j = 1; j <= 2 && i - j >= 0; j++) {
+          beforeLines.unshift(transcript[i - j].text);
+        }
+        if (beforeLines.length > 0) {
+          beforeLine = beforeLines.join(" ");
+        }
+
+        const afterLines = [];
+        for (let j = 1; j <= 4 && i + j < transcript.length; j++) {
+          afterLines.push(transcript[i + j].text);
+        }
+        if (afterLines.length > 0) {
+          afterLine = afterLines.join(" ");
+        }
+
+        // Get broader context (8 lines before and 12 lines after) for understanding
+        const startIdx = Math.max(0, i - 8);
+        const endIdx = Math.min(transcript.length - 1, i + 12);
+        for (let j = startIdx; j <= endIdx; j++) {
+          contextLines.push(transcript[j].text);
+        }
+        break;
+      }
+    }
+
+    if (!matchedLine) {
+      // Fallback: use the last line if timestamp is beyond transcript
+      matchedLine = transcript[transcript.length - 1];
+      matchedIndex = transcript.length - 1;
+
+      // Get buffer sentence (only before, since we're at the end)
+      const beforeLines = [];
+      for (let j = 1; j <= 2 && matchedIndex - j >= 0; j++) {
+        beforeLines.unshift(transcript[matchedIndex - j].text);
+      }
+      if (beforeLines.length > 0) {
+        beforeLine = beforeLines.join(" ");
+      }
+
+      const startIdx = Math.max(0, matchedIndex - 8);
+      for (let j = startIdx; j <= matchedIndex; j++) {
+        contextLines.push(transcript[j].text);
+      }
+    }
+
+    // Clean up the text with DeepSeek.
+    const cleanedText = await cleanupNoteText(
+      matchedLine.text,
+      beforeLine,
+      afterLine,
+      contextLines.join(" "),
+      videoTitle,
+    );
+
+    // Format timestamp as MM:SS
+    const minutes = Math.floor(safeTimestamp / 60);
+    const seconds = safeTimestamp % 60;
+    const formattedTimestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
+
+    // Create timestamped URL (Bilibili seeks with ?t= or &t=)
+    const urlSeparator = canonicalVideoBase.includes("?") ? "&" : "?";
+    const timestampedUrl = `${canonicalVideoBase}${urlSeparator}t=${safeTimestamp}s`;
+
+    // Create the note object
+    const note = {
+      id: `note_${Date.now()}`,
+      videoId: videoId,
+      videoTitle:
+        typeof videoTitle === "string"
+          ? videoTitle.slice(0, 500)
+          : "Untitled Video",
+      channelName:
+        typeof channelName === "string" ? channelName.slice(0, 300) : "",
+      timestamp: formattedTimestamp,
+      timestampSeconds: safeTimestamp,
+      timestampedUrl: timestampedUrl,
+      text: cleanedText,
+      rawText: matchedLine.text,
+      createdAt: Date.now(),
+    };
+
+    // Save to storage
+    await saveNoteToStorage(note);
+
+    // Notify side panel to refresh notes list
+    chrome.runtime.sendMessage({ action: "noteSaved", note }).catch(() => {});
+
+    return { success: true, note };
+  } catch (error) {
+    console.error("[Bilibili Digest] Save note error:", error);
+    return { success: false, error: error.message };
+  }
+}
+
+/**
+ * Cleans up transcript lines using DeepSeek.
+ * Takes the target line plus buffer sentences (1 before, 1 after).
+ * Uses JSON output to prevent any preambles from appearing.
+ */
+async function cleanupNoteText(
+  targetText,
+  beforeText,
+  afterText,
+  fullContext,
+  videoTitle,
+) {
+  const settings = await getSettings();
+  if (!settings.aiApiKey) {
+    return [beforeText, targetText, afterText].filter(Boolean).join(" ");
+  }
+
+  try {
+    debugLog("[Bilibili Digest] Requesting note cleanup");
+    const variables = {
+      videoTitle: videoTitle || "Unknown",
+      fullContext,
+      beforeText: beforeText || "(none)",
+      targetText,
+      afterText: afterText || "(none)",
+    };
+    const systemPrompt = await loadPromptSection(
+      "note-cleanup.md",
+      "System prompt",
+      variables,
+    );
+    const userPrompt = await loadPromptSection(
+      "note-cleanup.md",
+      "User prompt",
+      variables,
+    );
+    const { text: resultText } = await requestAiCompletion({
+      maxTokens: 512,
+      responseFormat: { type: "json_object" },
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+    });
+
+    let result = resultText.trim() || targetText;
+
+    // Parse the JSON response (tolerating trailing commas / fences).
+    try {
+      const parsed = parseLooseJson(result);
+      if (typeof parsed.quote === "string" && parsed.quote.trim()) {
+        return parsed.quote.trim().slice(0, 3000);
+      }
+    } catch (parseError) {
+      console.warn(
+        "[Bilibili Digest] JSON parse failed for note, stripping preambles:",
+        parseError,
+      );
+      result = result.replace(
+        /^(Here'?s?( the)?( cleaned)?( version)?:?\s*)/i,
+        "",
+      );
+      result = result.replace(
+        /^(The cleaned (quote|text|version)( is)?:?\s*)/i,
+        "",
+      );
+      result = result.replace(/^(I will.*?:?\s*)/i, "");
+      result = result.replace(/^(Cleaned:?\s*)/i, "");
+      result = result.replace(/^["']|["']$/g, "");
+    }
+
+    return result.slice(0, 3000);
+  } catch (e) {
+    console.error("[Bilibili Digest] Cleanup error:", e);
+  }
+
+  // Return combined raw text if cleanup fails
+  return [beforeText, targetText, afterText].filter(Boolean).join(" ");
+}
+
+/**
+ * Saves a note to chrome.storage.local
+ */
+async function saveNoteToStorage(note) {
+  const result = await chrome.storage.local.get("ytd_notes");
+  const notes = result.ytd_notes || [];
+  notes.unshift(note); // Add to beginning (newest first)
+
+  // Keep only last 100 notes to prevent storage bloat
+  if (notes.length > 100) {
+    notes.splice(100);
+  }
+
+  await chrome.storage.local.set({ ytd_notes: notes });
+}
+
+/**
+ * Gets notes from storage, optionally filtered by video ID
+ */
+async function handleGetNotes(videoId) {
+  try {
+    const result = await chrome.storage.local.get("ytd_notes");
+    let notes = result.ytd_notes || [];
+
+    if (videoId) {
+      notes = notes.filter((n) => n.videoId === videoId);
+    }
+
+    return { success: true, notes };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+}
+
+/**
+ * Deletes a note by ID
+ */
+async function handleDeleteNote(noteId) {
+  try {
+    const result = await chrome.storage.local.get("ytd_notes");
+    let notes = result.ytd_notes || [];
+    notes = notes.filter((n) => n.id !== noteId);
+    await chrome.storage.local.set({ ytd_notes: notes });
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+}
+
+async function handleExplainSelection(
+  selectedText,
+  transcriptContext,
+  videoTitle,
+) {
+  try {
+    const settings = await getSettings();
+    if (!settings.aiApiKey) {
+      return {
+        success: false,
+        error: "NO_AI_KEY",
+        message: "DeepSeek API key not configured.",
+      };
+    }
+
+    const variables = {
+      videoTitle: videoTitle || "Unknown",
+      selectedText,
+      transcriptContext: transcriptContext || "None",
+    };
+    const systemPrompt = await loadPromptSection(
+      "explain.md",
+      "System prompt",
+      variables,
+    );
+    const userPrompt = await loadPromptSection(
+      "explain.md",
+      "User prompt",
+      variables,
+    );
+
+    debugLog("[Bilibili Digest] Requesting selection explanation");
+    const { text: explanation } = await requestAiCompletion({
+      maxTokens: 1024,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+    });
+
+    return {
+      success: true,
+      explanation: explanation.trim(),
+    };
+  } catch (error) {
+    console.error("Explain selection error:", error);
+    return {
+      success: false,
+      error: error.message || "Failed to explain selection",
+    };
+  }
+}
+
+// ============================================================
+// TRANSLATION — Translate transcript batches into Simplified Chinese
+// ============================================================
+// Uses a low temperature for consistent, natural translations.
+
+/**
+ * Shared base rules that every translation prompt includes.
+ * These ensure translations sound natural rather than machine-translated.
+ *
+ * @param {string} targetLanguage - Must be 'zh'
+ * @returns {Promise<string>} - The base translation rules
+ */
+const TRANSLATION_TARGETS = Object.freeze({
+  zh: { langName: "Simplified Chinese", rulesSection: "Chinese rules" },
+  en: { langName: "English", rulesSection: "English rules" },
+});
+
+function normalizeTranslationTarget(targetLanguage) {
+  return targetLanguage === "en" || targetLanguage === "zh"
+    ? targetLanguage
+    : null;
+}
+
+async function getTranslationBaseRules(targetLanguage) {
+  const target = normalizeTranslationTarget(targetLanguage);
+  if (!target) {
+    throw new Error(`Unsupported translation target: ${targetLanguage}`);
+  }
+  const { langName, rulesSection } = TRANSLATION_TARGETS[target];
+  const langSpecific = await loadPromptSection("translation.md", rulesSection);
+  return loadPromptSection("translation.md", "Shared base rules", {
+    langName,
+    langSpecific,
+  });
+}
+
+function validateTranscriptBatchRequest(content) {
+  const segments = content?.segments;
+  if (!Array.isArray(segments) || segments.length < 1 || segments.length > 4) {
+    throw new Error("Transcript translation requires 1 to 4 segments");
+  }
+
+  const seenIds = new Set();
+  let totalCharacters = 0;
+  const normalized = segments.map((segment) => {
+    const id = typeof segment?.id === "string" ? segment.id.trim() : "";
+    const text = typeof segment?.text === "string" ? segment.text.trim() : "";
+    if (!/^[A-Za-z0-9:_-]{1,128}$/.test(id) || seenIds.has(id)) {
+      throw new Error("Transcript translation segment IDs must be unique and stable");
+    }
+    if (!text || text.length > 4000) {
+      throw new Error("Transcript translation segment text is invalid or too long");
+    }
+    seenIds.add(id);
+    totalCharacters += text.length;
+    return { id, text };
+  });
+  if (totalCharacters > 12000) {
+    throw new Error("Transcript translation batch is too large");
+  }
+  return normalized;
+}
+
+function looksLikeTranslationForTarget(targetLanguage, text, sourceText) {
+  if (targetLanguage === "zh") {
+    const latinLetters = (sourceText.match(/[A-Za-z]/g) || []).length;
+    if (latinLetters < 20) return true;
+    return /[\u3400-\u9fff]/.test(text);
+  }
+  // English target: the source is Chinese, so the translation must be
+  // predominantly Latin script rather than copied-through Chinese text.
+  const cjk = (text.match(/[\u3400-\u9fff]/g) || []).length;
+  const latin = (text.match(/[A-Za-z]/g) || []).length;
+  return latin > 0 && cjk <= latin * 0.5;
+}
+
+/**
+ * Aligns untrusted model output by exact stable ID. Missing, duplicated,
+ * unknown, empty, or clearly non-Chinese values become explicit row errors.
+ */
+function normalizeTranslatedSegmentBatch(parsed, sourceSegments, targetLanguage = "zh") {
+  const candidates = Array.isArray(parsed?.segments) ? parsed.segments : [];
+  const sourceById = new Map(sourceSegments.map((segment) => [segment.id, segment]));
+  const translatedById = new Map();
+
+  candidates.forEach((candidate) => {
+    if (
+      typeof candidate?.id !== "string" ||
+      typeof candidate?.text !== "string" ||
+      !sourceById.has(candidate.id) ||
+      translatedById.has(candidate.id)
+    ) {
+      return;
+    }
+    const text = candidate.text.trim();
+    const source = sourceById.get(candidate.id);
+    if (text && looksLikeTranslationForTarget(targetLanguage, text, source.text)) {
+      translatedById.set(candidate.id, text);
+    }
+  });
+
+  return {
+    segments: sourceSegments.map((source) => ({
+      id: source.id,
+      text: translatedById.get(source.id) || "",
+      error: translatedById.has(source.id)
+        ? ""
+        : "Missing or invalid translation",
+    })),
+  };
+}
+
+/**
+ * Translates content using DeepSeek.
+ * @param {Object} content - JSON object containing semantic transcript segments
+ * @param {string} contentType - Must be 'transcriptBatch'
+ * @param {string} targetLanguage - 'zh' for Simplified Chinese
+ * @param {string} videoTitle - The video title (for context)
+ * @returns {Object} - { success, translatedContent } or { success: false, error }
+ */
+async function handleTranslateContent(
+  content,
+  contentType,
+  targetLanguage,
+  videoTitle,
+) {
+  try {
+    if (!normalizeTranslationTarget(targetLanguage)) {
+      return {
+        success: false,
+        error: `Unsupported translation target: ${String(targetLanguage)}`,
+      };
+    }
+    if (contentType !== "transcriptBatch") {
+      return {
+        success: false,
+        error: `Unsupported translation content type: ${String(contentType)}`,
+      };
+    }
+
+    const settings = await getSettings();
+    if (!settings.aiApiKey) {
+      return { success: false, error: "DeepSeek API key not configured" };
+    }
+
+    const sourceSegments = validateTranscriptBatchRequest(content);
+    const { langName } = TRANSLATION_TARGETS[targetLanguage];
+    const baseRules = await getTranslationBaseRules(targetLanguage);
+    const systemPrompt = await loadPromptSection(
+      "translation.md",
+      "Transcript batch translation",
+      {
+        langName,
+        videoTitle: videoTitle || "Unknown",
+        baseRules,
+      },
+    );
+    const userContent = JSON.stringify({ segments: sourceSegments });
+    const translationOptions = {
+      temperature: 0.2,
+      maxTokens: 1536,
+      responseFormat: { type: "json_object" },
+    };
+    let result = await callAiTranslation(
+      systemPrompt,
+      userContent,
+      translationOptions,
+    );
+
+    // DeepSeek JSON mode can rarely return an empty content string. The prompt
+    // already requires JSON, so retry once without response_format.
+    if (!result.success && result.code === "EMPTY_AI_RESPONSE") {
+      result = await callAiTranslation(systemPrompt, userContent, {
+        temperature: translationOptions.temperature,
+        maxTokens: translationOptions.maxTokens,
+      });
+    }
+    if (!result.success) return result;
+
+    const parsed = parseLooseJson(result.text);
+    const aligned = normalizeTranslatedSegmentBatch(
+      parsed,
+      sourceSegments,
+      targetLanguage,
+    );
+    if (!aligned.segments.some((segment) => segment.text)) {
+      return {
+        success: false,
+        error: "Translation returned no valid segments",
+      };
+    }
+    return { success: true, translatedContent: aligned };
+  } catch (error) {
+    console.error("[Bilibili Digest] Translation error:", error);
+    return { success: false, error: error.message || "Translation failed" };
+  }
+}
+
+/**
+ * Makes a single DeepSeek call for translation.
+ * Uses temperature 0.3 for consistent, predictable translations.
+ *
+ * @param {string} systemPrompt - The system-level instructions
+ * @param {string} userContent - The user message (content to translate)
+ * @returns {Object} - { success, text } or { success: false, error }
+ */
+async function callAiTranslation(
+  systemPrompt,
+  userContent,
+  { temperature = 0.3, maxTokens = 8192, responseFormat } = {},
+) {
+  try {
+    const { text } = await requestAiCompletion({
+      temperature,
+      maxTokens,
+      responseFormat,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userContent },
+      ],
+    });
+
+    return { success: true, text };
+  } catch (error) {
+    if (error.status === 429) {
+      return {
+        success: false,
+        error: "Rate limited — try again in a moment",
+        code: "RATE_LIMITED",
+      };
+    }
+    return { success: false, error: error.message, code: error.code };
+  }
+}
+
+// Pure validators are exposed for the repository's Node tests only.
+globalThis.__YTD_TRANSLATION_TESTING__ = {
+  requestAiCompletion,
+  callAiTranslation,
+  validateTranscriptBatchRequest,
+  normalizeTranslatedSegmentBatch,
+  handleTranslateContent,
+  handleFetchTranscript,
+  handleGetVideoInfo,
+  md5,
+  deriveMixinKey,
+  signWbiWithKey,
+  pickSubtitleTrack,
+  cleanBilibiliSubtitleContent,
+  normalizeBilibiliSubtitleBody,
+  getTranslationBaseRules,
+  looksLikeTranslationForTarget,
+  validateAndFixTimestamps,
+};
