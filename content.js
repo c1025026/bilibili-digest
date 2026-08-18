@@ -575,7 +575,46 @@ function injectNoteButton() {
       showNoteButton();
       resetNoteButtonTimer();
     });
-    playerContainer.addEventListener("mouseleave", () => {
+    playerContainer.addEventListener("mouseleave", (e) => {
+      // The note button lives in a body-level wrapper that is a sibling of
+      // the player, so moving the cursor onto the button fires mouseleave on
+      // the player. Hiding here would set pointer-events:none on the button,
+      // hand the cursor back to the player, and the player's mousemove would
+      // re-show the button - a rapid show/hide loop that makes the cursor
+      // flicker and the button almost impossible to click. Keep it visible
+      // whenever the cursor moved onto the button.
+      const wrap = document.getElementById("bld-note-wrap");
+      if (wrap && e.relatedTarget && wrap.contains(e.relatedTarget)) {
+        return;
+      }
+      clearTimeout(bldNoteButtonTimer);
+      bldNoteButtonTimer = null;
+      hideNoteButton();
+    });
+  }
+
+  // While the cursor is directly on the button (not over the player), the
+  // player's mousemove never fires, so refresh the idle timer from the wrapper
+  // itself; otherwise the button can vanish right under the cursor.
+  if (!wrap.__bldNoteListenersAttached) {
+    wrap.__bldNoteListenersAttached = true;
+    wrap.addEventListener("mouseenter", () => {
+      showNoteButton();
+      resetNoteButtonTimer();
+    });
+    wrap.addEventListener("mousemove", () => {
+      showNoteButton();
+      resetNoteButtonTimer();
+    });
+    wrap.addEventListener("mouseleave", (e) => {
+      // Moving back onto the player keeps the button visible; the player's own
+      // handlers take over from there. Leaving toward anywhere else hides it.
+      if (e.relatedTarget) {
+        const player = document.querySelector(
+          ".bpx-player-container, #bilibili-player, .bpx-player-video-wrap",
+        );
+        if (player && player.contains(e.relatedTarget)) return;
+      }
       clearTimeout(bldNoteButtonTimer);
       bldNoteButtonTimer = null;
       hideNoteButton();
