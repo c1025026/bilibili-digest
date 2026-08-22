@@ -6,7 +6,7 @@
  *
  * It handles:
  * 1. Extracting video info (title, UP 主 name) from the page
- * 2. Adding a "摘要" button to Bilibili's action bar
+ * 2. Adding a fixed "摘要" button to the bottom-right corner of the page
  * 3. Adding a floating "记笔记" button on the video player
  *
  * Think of it like a robot sitting inside the Bilibili tab,
@@ -29,7 +29,7 @@ let bldNoteButtonRetryTimer = null;
 let bldDigestButton = null;
 let digestButtonObserver = null;
 let digestButtonReconcileTimer = null;
-let digestButtonResizeListenerAdded = false;
+let windowPositionListenersAdded = false;
 
 /**
  * True on Bilibili watch pages: https://www.bilibili.com/video/BV...
@@ -59,7 +59,7 @@ function init() {
 
   // Also set up an observer to handle Bilibili's dynamic content loading
   setupButtonObserver();
-  setupDigestButtonResizeListener();
+  setupWindowPositionListeners();
 }
 
 /**
@@ -180,37 +180,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // ============================================================
 
 /**
- * Injects a "摘要" button into Bilibili's action bar.
- * The button appears next to 点赞/投币/收藏/分享 etc. below the video.
- *
- * When clicked, it opens the Bilibili Digest side panel.
+ * True while the Bilibili player is expanded to web-fullscreen. In that mode
+ * the viewport is entirely the player surface, and a button in the
+ * bottom-right corner would cover the player's control bar (the fullscreen
+ * toggle lives bottom-right), so the Digest button hides until the normal
+ * page layout returns.
  */
-function isVisibleDigestHost(element) {
-  if (!element || !element.isConnected) return false;
-
-  const rect = element.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return false;
-
-  const style = window.getComputedStyle(element);
-  return style.display !== "none" && style.visibility !== "hidden";
-}
-
-/**
- * Bilibili can keep hidden copies of its responsive action toolbar in the DOM.
- * querySelector() can return one of those 0x0 copies before the toolbar the
- * viewer can actually see, so inspect every candidate and resolve the native
- * button group inside the visible action row for the current video.
- */
-function findDigestButtonHost() {
-  const directCandidates = Array.from(
-    document.querySelectorAll(".video-toolbar-left"),
-  ).filter(isVisibleDigestHost);
-  if (directCandidates.length > 0) return directCandidates[0];
-
+function isPlayerWebFullscreen() {
+  if (document.fullscreenElement) return true;
+  const player = document.querySelector(
+    ".bpx-player-container, #bilibili-player, .bpx-player-video-wrap",
+  );
+  if (!player) return false;
   return (
-    Array.from(document.querySelectorAll(".video-toolbar")).find(
-      isVisibleDigestHost,
-    ) || null
+    player.classList.contains("web-fullscreen") ||
+    document.body.classList.contains("web-fullscreen") ||
+    document.documentElement.classList.contains("web-fullscreen")
   );
 }
 
@@ -224,8 +209,8 @@ function createDigestButton() {
     <span class="bld-digest-label">摘要</span>
   `;
 
-  // Style the button - rounded pill in our terracotta accent, sized to sit
-  // comfortably among Bilibili's native action buttons.
+  // Style the button - rounded pill in our terracotta accent, sized to read
+  // clearly as a standalone floating action button.
   digestButton.style.cssText = `
     display: inline-flex;
     align-items: center;
@@ -240,7 +225,6 @@ function createDigestButton() {
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
-    margin-right: 8px;
     transition: background 0.2s, transform 0.1s, box-shadow 0.2s;
     box-shadow: 0 2px 8px rgba(200, 103, 79, 0.3);
     flex: 0 0 auto;
@@ -285,40 +269,12 @@ function createDigestButton() {
 }
 
 /**
- * Reconciles the Digest button with Bilibili's currently visible action row.
- * This is intentionally idempotent because Bilibili rebuilds its watch page
- * during navigation and at responsive breakpoints.
- */
-function positionDigestButton() {
-  const wrap = document.getElementById("bld-digest-wrap");
-  if (!wrap) return false;
-
-  const host = findDigestButtonHost();
-  if (!host) {
-    wrap.style.display = "none";
-    return false;
-  }
-
-  const rect = host.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) {
-    wrap.style.display = "none";
-    return false;
-  }
-
-  wrap.style.display = "flex";
-  wrap.style.left = rect.left + "px";
-  wrap.style.top = rect.top + "px";
-  wrap.style.height = rect.height + "px";
-  return true;
-}
-
-/**
  * Bilibili's watch page is a Vue app: inserting foreign nodes into
  * Vue-managed containers (such as .video-toolbar-left) breaks its DOM
  * patching and crashes the page render, graying the UP 主 area and
  * stopping the comment section from loading. The Digest button therefore
- * lives in a fixed-position wrapper appended to <body> and is aligned over
- * the toolbar with getBoundingClientRect(), never touching Bilibili's DOM.
+ * lives in a fixed-position wrapper appended to <body>, anchored to the
+ * bottom-right corner of the viewport, never touching Bilibili's DOM.
  */
 function injectDigestButton() {
   if (!isBilibiliVideoPage()) {
@@ -342,6 +298,8 @@ function injectDigestButton() {
     wrap = document.createElement("div");
     wrap.id = "bld-digest-wrap";
     wrap.style.position = "fixed";
+    wrap.style.right = "20px";
+    wrap.style.bottom = "20px";
     wrap.style.zIndex = "9999";
     wrap.style.display = "flex";
     wrap.style.alignItems = "center";
@@ -352,7 +310,8 @@ function injectDigestButton() {
     document.body.appendChild(wrap);
   }
 
-  positionDigestButton();
+  // Hide while the player occupies the whole viewport in web-fullscreen.
+  wrap.style.display = isPlayerWebFullscreen() ? "none" : "flex";
   debugLog("[Bilibili Digest Content] Digest button reconciled");
   return true;
 }
@@ -377,37 +336,41 @@ function repositionNoteButtonWithCurrentPlayer() {
   }
 }
 
-function setupDigestButtonResizeListener() {
-  if (digestButtonResizeListenerAdded) return;
+function setupWindowPositionListeners() {
+  if (windowPositionListenersAdded) return;
 
+  // The note button floats over the player, so it must follow the player as
+  // the page resizes or scrolls. The Digest button is anchored to the
+  // viewport corner and needs no repositioning.
   window.addEventListener("resize", () => {
-    scheduleDigestButtonReconciliation(120);
     repositionNoteButtonWithCurrentPlayer();
   });
-  // The floating wrappers are viewport-fixed, so they must follow the
-  // toolbar/player as the page scrolls.
   window.addEventListener(
     "scroll",
     () => {
-      scheduleDigestButtonReconciliation(80);
       repositionNoteButtonWithCurrentPlayer();
     },
     { passive: true },
   );
-  digestButtonResizeListenerAdded = true;
+  windowPositionListenersAdded = true;
 }
 
 /**
  * Sets up a MutationObserver to watch for Bilibili's dynamic content changes.
- * When the action buttons container appears (after navigation), we inject our button.
+ * SPA navigation rebuilds the body, so the observer reconciles the injected
+ * buttons (and their visibility) with the current page state.
  */
 function setupButtonObserver() {
   if (digestButtonObserver) return;
 
   digestButtonObserver = new MutationObserver(() => {
-    // Check if we need to inject the buttons
+    // Bilibili's SPA navigation rebuilds the body; debounce so the Digest
+    // button is injected on video pages, removed elsewhere, and hidden while
+    // the player is in web-fullscreen.
+    scheduleDigestButtonReconciliation();
+
+    // Check if we need to inject or reposition the note button
     if (isBilibiliVideoPage()) {
-      scheduleDigestButtonReconciliation();
       if (!bldNoteButton || !bldNoteButton.isConnected) {
         tryInjectNoteButton();
       } else {
@@ -771,7 +734,7 @@ function showNoteSavedToast(note) {
   toast.style.cssText = `
     position: fixed;
     bottom: 20px;
-    right: 20px;
+    left: 20px;
     z-index: 999999;
     background: #ffffff;
     border: 1px solid #ece5d9;
@@ -896,5 +859,3 @@ function escapeHtmlForContent(text) {
 // ============================================================
 // PAGE NAVIGATION DETECTION
 // ============================================================
-
-
