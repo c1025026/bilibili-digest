@@ -27,6 +27,18 @@ const ANALYSIS_KEY_POINTS_MAX_PER_CHAPTER = 30;
 const ANALYSIS_KEY_POINT_MAX_LENGTH = 200;
 const ANALYSIS_KEY_POINT_SUB_POINTS_MAX_PER_POINT = 5;
 const ANALYSIS_KEY_POINT_SUB_POINT_MAX_LENGTH = 160;
+const ANALYSIS_STRUCTURE_TITLE_MAX_LENGTH = 300;
+// The structure-title rename pass only sees the finalized chapter list, so it
+// is small and fast; a shorter hard timeout keeps total digest latency bounded.
+const AI_STRUCTURE_RENAME_HARD_TIMEOUT_MS = 60_000;
+
+// Mode-specific instructions injected into the structure-title rename prompt.
+// "yes" forces a structureTitle for every chapter; "auto" lets the model judge
+// whether the whole video forms a progressive chain before renaming anything.
+const STRUCTURE_TITLE_MODE_RULES = Object.freeze({
+  yes: 'You MUST provide a structureTitle for EVERY chapter. For a chapter with a clear PROGRESSIVE relationship (递进关系) with the chapter before it - e.g. fact -> cause, cause -> consequence, premise -> conclusion, problem -> solution, or a turn in the argument ("but", "so") - write a COMPLETE sentence (完整句子) that keeps the chapter\'s main content AND shows where it sits in the progression. When a chapter is PARALLEL (并列) or the progression is weak, set structureTitle EXACTLY EQUAL to the chapter\'s title. Read the structureTitles in order: they should connect like a coherent argument, each sentence building on the previous one, so the relationships between chapters are visible just from the titles.',
+  auto: 'First judge whether the chapters as a WHOLE form a clear progressive chain (递进关系贯穿全片). If they DO: provide a structureTitle for EVERY chapter - chapters with a clear PROGRESSIVE relationship (递进关系) with the chapter before it get a COMPLETE sentence (完整句子) that keeps the main content AND shows where it sits in the progression, and PARALLEL (并列) or weakly-related chapters get structureTitle EXACTLY EQUAL to their title. Read the structureTitles in order: they should connect like a coherent argument, each sentence building on the previous one, so the relationships between chapters are visible just from the titles. If the chapters as a WHOLE do NOT form a progressive chain (they are parallel topics or the progression is weak), output structureTitle as an EMPTY STRING ("") for EVERY chapter, meaning the Structure view keeps the Overview title.',
+});
 const debugLog = (...args) => {
   if (DEBUG) console.log(...args);
 };
@@ -42,6 +54,32 @@ chrome.storage.local
 async function getSettings() {
   const stored = await chrome.storage.local.get(YTD_SETTINGS.STORAGE_KEY);
   return YTD_SETTINGS.normalize(stored[YTD_SETTINGS.STORAGE_KEY]);
+}
+
+/**
+ * Reads the structure-title mode (auto/yes/no) for one video. The mode is
+ * stored per video; videos without an entry fall back to the legacy global
+ * value, and finally to "auto".
+ *
+ * @param {string} videoId - Per-part video identity (see YTD_SETTINGS.videoKey)
+ */
+async function getStructureTitleMode(videoId) {
+  const stored = await chrome.storage.local.get([
+    YTD_SETTINGS.STRUCTURE_TITLE_MODES_KEY,
+    YTD_SETTINGS.STRUCTURE_TITLE_MODE_KEY,
+  ]);
+  const modes = stored[YTD_SETTINGS.STRUCTURE_TITLE_MODES_KEY];
+  if (
+    videoId &&
+    modes &&
+    typeof modes === "object" &&
+    Object.prototype.hasOwnProperty.call(modes, videoId)
+  ) {
+    return YTD_SETTINGS.normalizeStructureTitleMode(modes[videoId]);
+  }
+  return YTD_SETTINGS.normalizeStructureTitleMode(
+    stored[YTD_SETTINGS.STRUCTURE_TITLE_MODE_KEY],
+  );
 }
 
 const promptFileCache = new Map();
@@ -88,6 +126,7 @@ async function requestAiCompletion({
   maxTokens,
   temperature,
   responseFormat,
+  hardTimeoutMs,
 }) {
   const settings = await getSettings();
   if (!settings.aiApiKey) {
@@ -126,9 +165,11 @@ async function requestAiCompletion({
     );
   };
 
+  const effectiveHardTimeoutMs =
+    hardTimeoutMs ?? AI_PROVIDER_HARD_TIMEOUT_MS;
   hardTimeoutId = setTimeout(
     () => abortForTimeout("hard"),
-    AI_PROVIDER_HARD_TIMEOUT_MS,
+    effectiveHardTimeoutMs,
   );
   resetIdleTimeout();
   try {
@@ -178,7 +219,9 @@ async function requestAiCompletion({
     }
     if (timeoutKind === "hard") {
       const timeoutError = new Error(
-        "DeepSeek request exceeded the 120-second limit. Please Retry.",
+        `DeepSeek request exceeded the ${Math.round(
+          effectiveHardTimeoutMs / 1000,
+        )}-second limit. Please Retry.`,
       );
       timeoutError.code = "AI_HARD_TIMEOUT";
       throw timeoutError;
@@ -328,9 +371,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       message.channelName,
       message.videoDescription,
       message.videoDuration,
+      message.videoId,
     )
       .then(sendResponse)
       .catch((err) => sendResponse({ error: err.message }));
+    return true;
+  }
+
+  if (message.action === "applyStructureTitles") {
+    // On-demand rename of the current video's finalized chapters only - no
+    // transcript, no re-analysis. Triggered when the user switches the
+    // structure-title mode in the sidebar.
+    handleApplyStructureTitles(
+      message.chapters,
+      message.videoTitle,
+      message.mode,
+    )
+      .then(sendResponse)
+      .catch((err) => sendResponse({ success: false, error: err.message }));
     return true;
   }
 
@@ -967,6 +1025,8 @@ function parseLooseJson(text) {
  * @param {string} transcriptText - The full transcript as plain text
  * @param {string} videoTitle - The video title
  * @param {string} channelName - The channel name
+ * @param {string} videoId - Per-part video identity, used to look up the
+ *   per-video structure-title mode
  * @returns {Object} - { success, analysis } or { success: false, error }
  */
 async function handleAnalyzeTranscript(
@@ -975,6 +1035,7 @@ async function handleAnalyzeTranscript(
   channelName,
   videoDescription,
   videoDuration,
+  videoId,
 ) {
   try {
     const settings = await getSettings();
@@ -1052,6 +1113,13 @@ async function handleAnalyzeTranscript(
     // Treat every model response as untrusted data. Rebuild the supported
     // schema and derive display timestamps from validated numeric seconds.
     analysis = validateAndFixTimestamps(analysis, maxTimestampSeconds);
+
+    // Structure-view titles come from a separate rename pass over the
+    // finalized chapters, so the naming rules never influence chapter
+    // division. addStructureTitles swallows its own errors and simply leaves
+    // chapters without structureTitles on failure.
+    const structureTitleMode = await getStructureTitleMode(videoId);
+    analysis = await addStructureTitles(analysis, videoTitle, structureTitleMode);
 
     return {
       success: true,
@@ -1174,6 +1242,124 @@ function validateAndFixTimestamps(analysis, maxSeconds) {
     .slice(0, 100);
 
   return { chapters, keyQuotes, keyMoments };
+}
+
+/**
+ * Renames chapters for the Structure view as a SEPARATE pass after the
+ * analysis has finalized the chapters. The analysis prompt no longer decides
+ * structureTitles, so naming rules can never influence chapter division.
+ *
+ * The rename prompt receives only the finalized chapters (index, timestamp,
+ * title, summary, keyPoints) and returns a structureTitle per index. Output is
+ * aligned strictly by index and treated as untrusted data. Any failure degrades
+ * gracefully: chapters without a structureTitle keep their Overview title in
+ * the Structure view (see buildMindMapModel in sidepanel.js).
+ *
+ * @param {Object} analysis - The validated analysis from the analysis pass
+ * @param {string} videoTitle - Video title for context
+ * @param {string} mode - "auto" (default), "yes", or "no"
+ * @returns {Promise<Object>} - Analysis with structureTitles attached
+ */
+async function addStructureTitles(analysis, videoTitle, mode = "auto") {
+  if (mode === "no") return analysis;
+
+  const chapters = Array.isArray(analysis?.chapters) ? analysis.chapters : [];
+  if (chapters.length === 0) return analysis;
+
+  try {
+    const chaptersJson = JSON.stringify(
+      chapters.map((chapter, index) => ({
+        index,
+        timestamp: chapter.timestamp || "",
+        title: chapter.title || "",
+        summary: chapter.summary || "",
+        keyPoints: (Array.isArray(chapter.keyPoints) ? chapter.keyPoints : [])
+          .map((point) =>
+            typeof point === "string" ? point : point?.text || "",
+          )
+          .filter(Boolean),
+      })),
+    );
+    const variables = {
+      videoTitle: videoTitle || "Unknown",
+      chaptersJson,
+      structureTitleModeRule:
+        STRUCTURE_TITLE_MODE_RULES[mode] || STRUCTURE_TITLE_MODE_RULES.auto,
+    };
+    const systemPrompt = await loadPromptSection(
+      "structure-title.md",
+      "System prompt",
+      variables,
+    );
+    const userPrompt = await loadPromptSection(
+      "structure-title.md",
+      "User prompt",
+      variables,
+    );
+    const { text } = await requestAiCompletion({
+      maxTokens: 4096,
+      temperature: 0.3,
+      responseFormat: { type: "json_object" },
+      hardTimeoutMs: AI_STRUCTURE_RENAME_HARD_TIMEOUT_MS,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+    });
+
+    const parsed = parseLooseJson(text);
+    const renamed = Array.isArray(parsed?.chapters) ? parsed.chapters : [];
+    const byIndex = new Map();
+    renamed.forEach((item) => {
+      const index = Number(item?.index);
+      if (
+        !Number.isInteger(index) ||
+        index < 0 ||
+        index >= chapters.length ||
+        byIndex.has(index)
+      ) {
+        return;
+      }
+      const structureTitle =
+        typeof item?.structureTitle === "string"
+          ? item.structureTitle.trim()
+          : "";
+      if (structureTitle) {
+        byIndex.set(
+          index,
+          structureTitle.slice(0, ANALYSIS_STRUCTURE_TITLE_MAX_LENGTH),
+        );
+      }
+    });
+
+    return {
+      ...analysis,
+      chapters: chapters.map((chapter, index) => ({
+        ...chapter,
+        structureTitle: byIndex.get(index) || "",
+      })),
+    };
+  } catch (error) {
+    console.warn("[Bilibili Digest] Structure-title rename skipped:", error.message);
+    return analysis;
+  }
+}
+
+/**
+ * Message handler for the sidebar's on-demand structure-title rename. Only the
+ * finalized chapters are touched - transcript and analysis stay untouched.
+ *
+ * @param {Array<Object>} chapters - The current analysis chapters
+ * @param {string} videoTitle - Video title for context
+ * @param {string} mode - "auto", "yes", or "no"
+ * @returns {Promise<Object>} - { success: true, chapters } with structureTitles
+ */
+async function handleApplyStructureTitles(chapters, videoTitle, mode) {
+  if (!Array.isArray(chapters) || chapters.length === 0) {
+    throw new Error("No chapters provided for structure-title rename");
+  }
+  const result = await addStructureTitles({ chapters }, videoTitle, mode);
+  return { success: true, chapters: result.chapters };
 }
 
 // ============================================================
@@ -1814,4 +2000,7 @@ globalThis.__YTD_TRANSLATION_TESTING__ = {
   getTranslationBaseRules,
   looksLikeTranslationForTarget,
   validateAndFixTimestamps,
+  addStructureTitles,
+  handleApplyStructureTitles,
+  getStructureTitleMode,
 };

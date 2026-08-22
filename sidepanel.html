@@ -179,11 +179,23 @@
             <div class="section-header">
               <div class="section-title">结构</div>
               <div class="mindmap-actions">
+                <label class="structure-mode-label" for="structureTitleMode">
+                  结构标题
+                </label>
+                <select
+                  class="structure-mode-select"
+                  id="structureTitleMode"
+                  aria-label="结构化标题生成方式"
+                  title="是否自定义结构视图中的章节标题"
+                >
+                  <option value="auto">自动</option>
+                  <option value="yes">是</option>
+                  <option value="no">否</option>
+                </select>
                 <button
                   class="enhance-btn"
                   id="mindmapDepthBtn"
                   type="button"
-                  style="display: none"
                   aria-pressed="false"
                   title="展开关键观点下的第三层细节"
                 >

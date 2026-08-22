@@ -34,6 +34,7 @@ let errorAction = null;
 let mindMapAllExpanded = false; // "全部展开/收起" state for the Mind Map tab
 let mindMapThreeLevelsEnabled = false; // "三层/两层" state for the Mind Map tab
 let mindMapInterval = null; // Polling handle for current-chapter highlighting
+let structureTitleMode = "auto"; // "auto" | "yes" | "no" - sidebar preference
 
 // --- Translation state ---
 // The public transcript control intentionally supports only the original
@@ -420,6 +421,11 @@ function setupEventListeners() {
     .getElementById("mindmapDepthBtn")
     ?.addEventListener("click", toggleMindMapDepth);
 
+  // Structure-title mode (auto / yes / no)
+  document
+    .getElementById("structureTitleMode")
+    ?.addEventListener("change", handleStructureTitleModeChange);
+
   // Notes filter buttons
   document.getElementById("notesFilterThis")?.addEventListener("click", () => {
     setNotesFilter(false);
@@ -438,6 +444,117 @@ function setNotesFilter(showAll) {
   thisVideoButton?.setAttribute("aria-pressed", String(!showAll));
   allNotesButton?.classList.toggle("active", showAll);
   allNotesButton?.setAttribute("aria-pressed", String(showAll));
+}
+
+/**
+ * Loads the structure-title mode for one video. The mode is stored per video;
+ * videos without an entry fall back to the legacy global value, then "auto".
+ *
+ * @param {string} videoId - Per-part video identity
+ */
+async function loadStructureTitleMode(videoId) {
+  try {
+    const stored = await chrome.storage.local.get([
+      YTD_SETTINGS.STRUCTURE_TITLE_MODES_KEY,
+      YTD_SETTINGS.STRUCTURE_TITLE_MODE_KEY,
+    ]);
+    const modes = stored[YTD_SETTINGS.STRUCTURE_TITLE_MODES_KEY];
+    if (
+      videoId &&
+      modes &&
+      typeof modes === "object" &&
+      Object.prototype.hasOwnProperty.call(modes, videoId)
+    ) {
+      return YTD_SETTINGS.normalizeStructureTitleMode(modes[videoId]);
+    }
+    return YTD_SETTINGS.normalizeStructureTitleMode(
+      stored[YTD_SETTINGS.STRUCTURE_TITLE_MODE_KEY],
+    );
+  } catch (error) {
+    console.error("[Bilibili Digest Panel] Could not load structure title mode:", error);
+    return "auto";
+  }
+}
+
+/**
+ * True when the current analysis needs a (small) on-demand rename call for the
+ * given mode: "yes" whenever any chapter lacks a structureTitle, "auto" only
+ * when no chapter carries one (titles from a previous run are reused).
+ */
+function needsStructureTitleRename(chapters, mode) {
+  if (mode === "no") return false;
+  const hasMissing = chapters.some(
+    (chapter) => !(chapter?.structureTitle || "").trim(),
+  );
+  if (mode === "yes") return hasMissing;
+  // "auto": only re-run when no chapter carries a structureTitle yet, so
+  // titles from a previous run are reused instead of paying for another call.
+  return chapters.every(
+    (chapter) => !(chapter?.structureTitle || "").trim(),
+  );
+}
+
+/**
+ * Persists the structure-title mode and applies it to the current video
+ * immediately: "no" only re-renders (overview titles), while "yes"/"auto"
+ * run a small on-demand rename over the finalized chapters when needed -
+ * never a full regeneration.
+ */
+async function handleStructureTitleModeChange(event) {
+  const nextMode = YTD_SETTINGS.normalizeStructureTitleMode(
+    event?.target?.value,
+  );
+  structureTitleMode = nextMode;
+
+  if (!currentVideoId) return; // No active video context yet.
+
+  try {
+    const stored = await chrome.storage.local.get(
+      YTD_SETTINGS.STRUCTURE_TITLE_MODES_KEY,
+    );
+    const modes = stored[YTD_SETTINGS.STRUCTURE_TITLE_MODES_KEY];
+    const modeMap =
+      modes && typeof modes === "object" ? { ...modes } : {};
+    modeMap[currentVideoId] = nextMode;
+    await chrome.storage.local.set({
+      [YTD_SETTINGS.STRUCTURE_TITLE_MODES_KEY]: modeMap,
+    });
+  } catch (error) {
+    console.error("[Bilibili Digest Panel] Could not save structure title mode:", error);
+  }
+
+  const chapters = currentAnalysis?.chapters;
+  if (!Array.isArray(chapters) || chapters.length === 0) {
+    return; // No analysis yet - the mode applies when analysis is generated.
+  }
+
+  if (!needsStructureTitleRename(chapters, nextMode)) {
+    renderMindMap(currentAnalysis);
+    return;
+  }
+
+  const mindmapList = document.getElementById("mindmapList");
+  if (mindmapList) {
+    mindmapList.innerHTML =
+      '<li class="mindmap-empty">正在生成结构标题…</li>';
+  }
+
+  try {
+    const result = await chrome.runtime.sendMessage({
+      action: "applyStructureTitles",
+      chapters,
+      videoTitle: currentVideoTitle,
+      mode: nextMode,
+    });
+    if (result?.success && Array.isArray(result.chapters)) {
+      currentAnalysis = { ...currentAnalysis, chapters: result.chapters };
+      await saveToCache(currentVideoId);
+    }
+  } catch (error) {
+    console.error("[Bilibili Digest Panel] Structure-title rename failed:", error);
+  }
+
+  renderMindMap(currentAnalysis);
 }
 
 // ============================================================
@@ -553,6 +670,12 @@ async function startDigest(videoId, videoUrl, bvid, p) {
     showState("results");
     return;
   }
+
+  // Load this video's structure-title mode before any mind-map render, so the
+  // toggle follows the video instead of a global setting.
+  structureTitleMode = await loadStructureTitleMode(videoId);
+  const modeSelect = document.getElementById("structureTitleMode");
+  if (modeSelect) modeSelect.value = structureTitleMode;
 
   // Every video change invalidates observer work and in-flight translations.
   if (videoId !== currentVideoId) {
@@ -906,17 +1029,28 @@ function renderResults(analysis) {
  * Key points may be plain strings (legacy caches) or { text, subPoints }
  * objects (current prompt); both are normalized here so the renderer only
  * ever sees the object form.
+ * Chapters may carry an optional structureTitle (a short phrase showing the
+ * progression between chapters); when present the Structure view uses it,
+ * otherwise it falls back to the Overview title.
+ * The sidebar's structure-title mode overrides this: "no" always shows the
+ * Overview title (structureTitle ignored); "yes"/"auto" use structureTitle
+ * when present.
  *
  * @param {Object} analysis - The analysis from DeepSeek
- * @returns {Array<Object>} - Chapters with displayPoints ({ text, subPoints })
+ * @param {string} mode - "auto" (default), "yes", or "no"
+ * @returns {Array<Object>} - Chapters with displayTitle and displayPoints
  */
-function buildMindMapModel(analysis) {
+function buildMindMapModel(analysis, mode = "auto") {
   const chapters = Array.isArray(analysis?.chapters) ? analysis.chapters : [];
   return chapters
     .map((chapter) => {
       const title =
         typeof chapter?.title === "string" ? chapter.title.trim() : "";
       if (!title) return null;
+      const structureTitle =
+        typeof chapter?.structureTitle === "string"
+          ? chapter.structureTitle.trim()
+          : "";
       const keyPoints = Array.isArray(chapter?.keyPoints)
         ? chapter.keyPoints
             .map((point) => {
@@ -946,6 +1080,11 @@ function buildMindMapModel(analysis) {
             : [];
       return {
         title,
+        structureTitle,
+        // The Structure view may show a dedicated title that conveys the
+        // progression between chapters; without one it reuses the Overview
+        // title so parallel or weakly-related chapters stay consistent.
+        displayTitle: mode === "no" ? title : structureTitle || title,
         timestamp:
           typeof chapter?.timestamp === "string" ? chapter.timestamp : "",
         timestampSeconds: Number(chapter?.timestampSeconds) || 0,
@@ -968,12 +1107,8 @@ function renderMindMap(analysis) {
   const intro = document.getElementById("mindmapIntro");
   if (!mindmapList) return;
 
-  const model = buildMindMapModel(analysis);
+  const model = buildMindMapModel(analysis, structureTitleMode);
   const hasContent = model.some((chapter) => chapter.displayPoints.length > 0);
-  const hasThreeLevels = model.some((chapter) =>
-    chapter.displayPoints.some((point) => point.subPoints.length > 0),
-  );
-
   // The intro only belongs between chapters that carry no points at all;
   // an empty list already shows its own placeholder.
   if (intro) intro.style.display = model.length > 0 && !hasContent ? "block" : "none";
@@ -981,7 +1116,7 @@ function renderMindMap(analysis) {
   mindmapList.innerHTML = "";
   if (model.length === 0) {
     mindmapList.innerHTML = '<li class="mindmap-empty">暂无可展示的章节。</li>';
-    updateMindMapDepthButton(false);
+    updateMindMapDepthButton();
     updateMindMapToggleLabel();
     return;
   }
@@ -1000,7 +1135,7 @@ function renderMindMap(analysis) {
     chevron.textContent = "▸";
     chevron.setAttribute("role", "button");
     chevron.setAttribute("tabindex", "0");
-    chevron.setAttribute("aria-label", chapter.title);
+    chevron.setAttribute("aria-label", chapter.displayTitle);
     chevron.setAttribute("aria-expanded", "false");
     chevron.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -1019,7 +1154,7 @@ function renderMindMap(analysis) {
 
     const title = document.createElement("span");
     title.className = "mindmap-chapter-title";
-    title.textContent = chapter.title;
+    title.textContent = chapter.displayTitle;
 
     row.append(chevron, stamp, title);
     li.appendChild(row);
@@ -1055,7 +1190,7 @@ function renderMindMap(analysis) {
   });
 
   mindmapList.appendChild(fragment);
-  updateMindMapDepthButton(hasThreeLevels);
+  updateMindMapDepthButton();
   updateMindMapToggleLabel();
 }
 
@@ -1103,21 +1238,17 @@ function updateMindMapToggleLabel() {
  */
 function toggleMindMapDepth() {
   mindMapThreeLevelsEnabled = !mindMapThreeLevelsEnabled;
-  updateMindMapDepthButton(true);
+  updateMindMapDepthButton();
 }
 
 /**
- * Shows/hides the depth toggle and applies the current depth preference.
- * The third level is always optional: the button only appears when the
- * analysis actually carries sub-points.
+ * Applies the current depth preference. The toggle stays visible in the
+ * Structure tab regardless of whether the analysis carries sub-points, so it
+ * never has to wait for the structure results to appear.
  */
-function updateMindMapDepthButton(hasThreeLevels) {
+function updateMindMapDepthButton() {
   const btn = document.getElementById("mindmapDepthBtn");
   if (!btn) return;
-  if (!hasThreeLevels) {
-    btn.style.display = "none";
-    return;
-  }
   btn.style.display = "inline-block";
   btn.textContent = mindMapThreeLevelsEnabled ? "两层" : "三层";
   btn.setAttribute("aria-pressed", String(mindMapThreeLevelsEnabled));
@@ -1413,6 +1544,7 @@ async function triggerAnalysis() {
       channelName: currentChannelName,
       videoDescription: currentVideoDescription,
       videoDuration: currentVideoDuration,
+      videoId: currentVideoId,
     });
 
     // Ignore responses from runs superseded by regeneration or a video change.

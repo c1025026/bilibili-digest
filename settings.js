@@ -13,6 +13,13 @@ var YTD_SETTINGS = (() => {
     aiModel: "deepseek-v4-flash",
   });
 
+  // Sidebar-only preference, stored per video under STRUCTURE_TITLE_MODES_KEY
+  // so each video remembers its own choice. STRUCTURE_TITLE_MODE_KEY is the
+  // legacy global key, kept only as the default fallback for videos without a
+  // per-video entry; it is no longer written.
+  const STRUCTURE_TITLE_MODE_KEY = "ytd_structure_title_mode";
+  const STRUCTURE_TITLE_MODES_KEY = "ytd_structure_title_modes";
+
   const BVID_PATTERN = /^BV[0-9A-Za-z]{8,12}$/;
 
   function isLegacyCustom(input) {
@@ -37,6 +44,10 @@ var YTD_SETTINGS = (() => {
       settings: normalize(input),
       migrated: isLegacyCustom(input),
     };
+  }
+
+  function normalizeStructureTitleMode(value) {
+    return value === "yes" || value === "no" ? value : "auto";
   }
 
   function chatCompletionsUrl() {
@@ -108,10 +119,13 @@ var YTD_SETTINGS = (() => {
 
   return {
     STORAGE_KEY,
+    STRUCTURE_TITLE_MODE_KEY,
+    STRUCTURE_TITLE_MODES_KEY,
     DEFAULTS,
     BVID_PATTERN,
     isLegacyCustom,
     normalize,
+    normalizeStructureTitleMode,
     migrateLegacyCustom,
     chatCompletionsUrl,
     isBilibiliVideoUrl,

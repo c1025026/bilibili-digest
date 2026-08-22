@@ -18,6 +18,7 @@ You must provide:
 CHAPTER TITLE RULES:
 - Choose titles that accurately and distinctively describe each chapter's topic, so a reader can see the video's logical flow just from the titles.
 - Avoid vague, generic titles like "介绍", "总结", or "其他".
+- CHAPTER GRANULARITY: do not split one topic into several chapters just because it lists items. Consecutive items of the same kind (e.g. three solutions, several steps, reasons, or examples listed one after another) belong in ONE chapter - put the individual items in that chapter's keyPoints/subPoints instead.
 
 KEY POINTS RULES:
 - keyPoints are DISTILLED INSIGHTS in Simplified Chinese, one complete sentence per point. They are NOT verbatim transcript lines and must never be quoted directly.

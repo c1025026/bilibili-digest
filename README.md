@@ -7,6 +7,7 @@ Turn every Bilibili video into a resource for deep learning. Bilibili Digest bri
 - Turn captions into a readable, searchable learning resource.
 - Learn languages with the original transcript, an English translation, or an aligned bilingual view.
 - Build understanding with an AI overview, chapters, key quotes, and selected-text explanations.
+- The Overview tab shows descriptive chapter titles and summaries; the Structure tab uses short sentences that convey both each chapter's content and its role in the progression, and keeps the overview title when chapters are parallel. A per-video sidebar option (auto/yes/no) controls whether structure titles are customized.
 - Skim a video's logic with a collapsible structure tree (chapters → key points → optional details).
 - Navigate long videos by clicking timestamps in the transcript, overview, or notes.
 - Save polished timestamped notes for later study.
