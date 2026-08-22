@@ -17,22 +17,33 @@
           <div class="video-title" id="videoTitle"></div>
           <div class="video-channel" id="videoChannel"></div>
         </div>
-        <button
-          class="settings-btn"
-          id="settingsBtn"
-          type="button"
-          title="打开 Bilibili Digest 设置"
-          aria-label="打开 Bilibili Digest 设置"
-        >
-          设置
-        </button>
+        <div class="header-actions">
+          <button
+            class="regenerate-btn"
+            id="regenerateBtn"
+            type="button"
+            style="display: none"
+            title="清除当前视频的缓存，重新获取字幕并生成译文和 AI 概览"
+          >
+            重新生成
+          </button>
+          <button
+            class="settings-btn"
+            id="settingsBtn"
+            type="button"
+            title="打开 Bilibili Digest 设置"
+            aria-label="打开 Bilibili Digest 设置"
+          >
+            设置
+          </button>
+        </div>
       </div>
 
       <!-- Tab navigation -->
       <div class="tabs" id="tabsNav" style="display: none">
         <button class="tab active" data-tab="transcript">字幕</button>
         <button class="tab" data-tab="overview">概览</button>
-        <button class="tab" data-tab="mindmap">脑图</button>
+        <button class="tab" data-tab="mindmap">结构</button>
         <button class="tab" data-tab="notes">笔记</button>
       </div>
     </div>
@@ -166,7 +177,7 @@
         <div class="tab-panel" data-panel="mindmap">
           <div class="section">
             <div class="section-header">
-              <div class="section-title">脑图</div>
+              <div class="section-title">结构</div>
               <button
                 class="enhance-btn"
                 id="mindmapToggleAllBtn"

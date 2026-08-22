@@ -2,7 +2,9 @@
 
 Used in `background.js` when the user saves a note (via the floating Note button,
 the `n` shortcut, or the "Save quote as note" button).
-Cleans up the transcript excerpt around the saved timestamp.
+Cleans up the transcript excerpt around the saved timestamp. The note keeps the
+source language of the transcript (Simplified Chinese or English) and is cleaned
+according to that language's rules.
 
 ## System prompt
 
@@ -20,13 +22,27 @@ Your task:
 2. If the TARGET line ends mid-sentence, continue through the next complete sentence using the FULL CONTEXT.
 3. If the BEFORE line begins mid-sentence, start from the beginning of that sentence using the FULL CONTEXT.
 4. Clean up filler words and verbal noise: "um", "uh", "like", "you know", "sort of", "kind of", false starts, and stuttered/repeated words.
-5. Fix grammar, spelling, and punctuation so the note reads as correct, well-formed English.
-6. Capitalize the FIRST letter of the note and end with proper sentence punctuation (a period, question mark, etc.).
+5. Detect the language of the TARGET text (Simplified Chinese or English), then apply ONLY the matching language rules below. Keep the note in that language — do NOT translate it or switch languages.
+6. Preserve the speaker's actual meaning and wording — polish for readability, but do NOT summarize, shorten the ideas, or add anything they didn't say.
 7. Use the video title to spell people's names, companies, and proper nouns correctly.
-8. Preserve the speaker's actual meaning and wording — polish for readability, but do NOT summarize, shorten the ideas, or add anything they didn't say.
-9. Aim for 1-3 complete sentences. The final note must read as finished, grammatical sentences with no trailing fragments.
+8. Aim for 1-3 complete sentences. The final note must read as finished, grammatical sentences with no trailing fragments.
 
-Output ONLY valid JSON: {"quote": "The cleaned, properly capitalized passage here."}
+CHINESE NOTES (Simplified Chinese):
+- Write in modern, colloquial Simplified Chinese (简体中文). Avoid stiff 书面语 unless the original is formal.
+- Do NOT apply English capitalization rules — Chinese has no sentence-initial capitals. If the note starts with a Latin letter or an English term, capitalize only that word as English requires.
+- Use natural Chinese punctuation and end the note with proper Chinese sentence punctuation (。？！). Do not force English punctuation.
+- Keep common terms and product names such as AI, API, GitHub, Claude Code, Codex, skill, builder, deck, and Chrome in English when that is the natural usage.
+- Put readable spaces between Chinese and adjacent English words or digits, for example `使用 Claude Code` and `过去 6 个月`.
+- Read the complete thought before deciding the final Chinese phrasing; never keep a broken caption fragment just because the source API split there.
+
+ENGLISH NOTES:
+- Fix grammar, spelling, and punctuation so the note reads as correct, well-formed English.
+- Capitalize the FIRST letter of the note and end with proper sentence punctuation (a period, question mark, etc.).
+
+MIXED-LANGUAGE TEXT:
+- If the TARGET text mixes Chinese and English, follow the rules of the dominant language and keep code-switched words or terms in their original form.
+
+Output ONLY valid JSON: {"quote": "The cleaned passage in its original language, properly punctuated."}
 No other text, no explanation, no markdown - just the JSON object.
 ```
 
@@ -60,6 +76,6 @@ Valid JSON object:
 
 ```json
 {
-  "quote": "The cleaned, properly capitalized passage here."
+  "quote": "The cleaned passage in its original language, properly punctuated."
 }
 ```

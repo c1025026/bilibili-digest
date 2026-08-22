@@ -28,6 +28,7 @@ let currentChannelName = "";
 let currentVideoDescription = "";
 let currentVideoDuration = 0;
 let isAnalysisLoading = false; // Track if analysis is in progress
+let analysisGeneration = 0; // Invalidates analysis responses superseded by regeneration
 let bilibiliTabId = null; // Store the Bilibili tab ID for reliable messaging
 let errorAction = null;
 let mindMapAllExpanded = false; // "全部展开/收起" state for the Mind Map tab
@@ -372,6 +373,10 @@ function setupEventListeners() {
     }
   });
 
+  document
+    .getElementById("regenerateBtn")
+    ?.addEventListener("click", regenerateDigest);
+
   document.getElementById("settingsBtn")?.addEventListener("click", () => {
     chrome.runtime.sendMessage({ action: "openOptions" });
   });
@@ -675,6 +680,62 @@ async function startDigest(videoId, videoUrl, bvid, p) {
 
   // DON'T run LLM analysis automatically - wait for user to click Overview tab
   // This saves tokens when user just wants to see the transcript
+}
+
+/**
+ * Clears the current video's cached digest and re-runs the full pipeline:
+ * transcript fetch, translations, and (if an AI tab is active) analysis.
+ */
+async function regenerateDigest() {
+  if (!currentVideoId) return;
+
+  const confirmed = window.confirm(
+    "重新生成将清除当前视频的缓存（字幕、译文和 AI 概览），重新获取字幕并重新生成。这会消耗 API 额度，确定继续吗？",
+  );
+  if (!confirmed) return;
+
+  const btn = document.getElementById("regenerateBtn");
+  if (btn) btn.disabled = true;
+
+  try {
+    // Invalidate any in-flight analysis and translation work.
+    analysisGeneration += 1;
+    translationGeneration += 1;
+    isAnalysisLoading = false;
+    if (transcriptScrollObserver) transcriptScrollObserver.disconnect();
+    transcriptScrollObserver = null;
+
+    // Drop in-memory translations for this video (storage cache is cleared next).
+    const videoPrefix = `${currentVideoId}:`;
+    for (const key of [...transcriptParagraphCache.keys()]) {
+      if (key.startsWith(videoPrefix)) transcriptParagraphCache.delete(key);
+    }
+
+    // Clear the persistent per-video cache so startDigest fetches fresh.
+    await chrome.storage.local.remove(`digest_${currentVideoId}`);
+
+    // Reset in-memory digest state (startDigest early-returns when analysis exists).
+    currentAnalysis = null;
+    currentTranscript = null;
+    currentTranscriptText = null;
+    currentTranscriptTimestamped = null;
+    currentTranscriptLanguage = null;
+
+    await startDigest(currentVideoId, currentVideoUrl, currentBvid, currentPart);
+
+    // If the user is on an AI tab, regenerate the analysis for it too.
+    const active = activeTabName();
+    if (
+      (active === "overview" || active === "mindmap") &&
+      !currentAnalysis &&
+      !isAnalysisLoading
+    ) {
+      triggerAnalysis();
+    }
+  } finally {
+    const btnAfter = document.getElementById("regenerateBtn");
+    if (btnAfter) btnAfter.disabled = false;
+  }
 }
 
 // ============================================================
@@ -1173,6 +1234,11 @@ function showState(state) {
   document.getElementById("tabsNav").style.display =
     state === "results" ? "flex" : "none";
 
+  const regenerateBtn = document.getElementById("regenerateBtn");
+  if (regenerateBtn) {
+    regenerateBtn.style.display = state === "results" ? "inline-block" : "none";
+  }
+
   if (state !== "results") {
     stopPlaybackTracking();
   }
@@ -1243,6 +1309,8 @@ async function triggerAnalysis() {
   if (!currentTranscriptTimestamped || isAnalysisLoading || currentAnalysis)
     return;
 
+  analysisGeneration += 1;
+  const generation = analysisGeneration;
   isAnalysisLoading = true;
 
   // Show loading indicators in the Overview and Mind Map tabs
@@ -1270,6 +1338,9 @@ async function triggerAnalysis() {
       videoDuration: currentVideoDuration,
     });
 
+    // Ignore responses from runs superseded by regeneration or a video change.
+    if (generation !== analysisGeneration) return;
+
     if (!analysisResult.success) {
       const failureMessage = `生成失败：${escapeHtml(analysisResult.error || "未知错误")}`;
       if (chapterList)
@@ -1289,6 +1360,7 @@ async function triggerAnalysis() {
     // Save to cache now that we have analysis
     await saveToCache(currentVideoId);
   } catch (error) {
+    if (generation !== analysisGeneration) return;
     console.error("[Bilibili Digest Panel] Analysis error:", error);
     const errorMessage = `错误：${escapeHtml(error.message)}`;
     if (chapterList)
