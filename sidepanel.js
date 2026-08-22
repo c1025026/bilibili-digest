@@ -288,10 +288,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 //     apply per-tab panel state to tabs spawned in unusual ways (e.g. a
 //     link opened from another app) — which let the panel linger on
 //     non-Bilibili pages.
-//   - Front tab IS a Bilibili video but on a different video -> refresh the digest.
-//     Bilibili loads a fresh page per video, so URL changes drive refreshes;
-//     startDigest() caches per video,
-//     making re-checks instant and free for already-digested videos.
+//   - Front tab IS a Bilibili video but a DIFFERENT video -> the panel closes
+//     itself (window.close()). The digest (and any lazy overview generation)
+//     only starts when the user explicitly opens the panel on that video, so
+//     switching videos can never silently follow, render a cached overview,
+//     or let the previous video's in-flight results leak into the new one.
+//   - Front tab is the SAME video -> refresh when results aren't showing
+//     (e.g. the page was reloaded); startDigest() caches per video.
 //
 // Everything is scoped to the window this panel lives in: tab switches in
 // OTHER browser windows must not close this panel or hijack its content.
@@ -319,7 +322,7 @@ function panelIsShowingResults() {
 
 /**
  * Reacts to the URL now in front of the panel: close on non-Bilibili,
- * refresh the digest when the video changed.
+ * close when a different video is in front, refresh the same video on demand.
  */
 function handleFrontTabUrl(url) {
   if (!YTD_SETTINGS.isBilibiliVideoUrl(url)) {
@@ -330,9 +333,16 @@ function handleFrontTabUrl(url) {
 
   const video = extractBilibiliVideo(url);
   const newVideoId = video ? YTD_SETTINGS.videoKey(video.bvid, video.p) : null;
-  // Refresh when the video changed, or when we're not currently showing
-  // results (e.g. user went home, then clicked back into the same video).
-  if (newVideoId !== currentVideoId || !panelIsShowingResults()) {
+  // Switching to a different video closes the panel instead of following it:
+  // the digest and any lazy overview generation only run when the user
+  // explicitly opens the panel on that video.
+  if (newVideoId !== currentVideoId) {
+    window.close();
+    return;
+  }
+  // Same video: refresh when we're not currently showing results (e.g. the
+  // page was reloaded or the user navigated back into it).
+  if (!panelIsShowingResults()) {
     scheduleDigestRefresh();
   }
 }
@@ -671,25 +681,35 @@ async function startDigest(videoId, videoUrl, bvid, p) {
     return;
   }
 
-  // Load this video's structure-title mode before any mind-map render, so the
-  // toggle follows the video instead of a global setting.
-  structureTitleMode = await loadStructureTitleMode(videoId);
-  const modeSelect = document.getElementById("structureTitleMode");
-  if (modeSelect) modeSelect.value = structureTitleMode;
+  // Claim this video as the current one up front. Every async continuation
+  // below re-checks that it is still current before touching shared state,
+  // so a newer startDigest (a video switch) can never be clobbered by the
+  // stale one that was already in flight.
+  const previousVideoId = currentVideoId;
+  currentVideoId = videoId;
+  currentVideoUrl = videoUrl;
 
-  // Every video change invalidates observer work and in-flight translations.
-  if (videoId !== currentVideoId) {
+  // Every video change invalidates observer work, in-flight translations,
+  // and in-flight analysis responses from the previous video.
+  if (previousVideoId !== videoId) {
     translationGeneration += 1;
+    analysisGeneration += 1;
     if (transcriptScrollObserver) transcriptScrollObserver.disconnect();
     transcriptScrollObserver = null;
   }
 
+  // Load this video's structure-title mode before any mind-map render, so the
+  // toggle follows the video instead of a global setting.
+  structureTitleMode = await loadStructureTitleMode(videoId);
+  if (currentVideoId !== videoId) return; // A newer video claimed the panel.
+  const modeSelect = document.getElementById("structureTitleMode");
+  if (modeSelect) modeSelect.value = structureTitleMode;
+
   // Check cache for this video
   const cached = await loadFromCache(videoId);
+  if (currentVideoId !== videoId) return; // A newer video claimed the panel.
   if (cached) {
     debugLog("Loading from cache:", videoId);
-    currentVideoId = videoId;
-    currentVideoUrl = videoUrl;
     currentAnalysis = cached.analysis || null;
     currentTranscript = cached.transcript;
     currentTranscriptText = cached.transcriptText;
@@ -733,8 +753,6 @@ async function startDigest(videoId, videoUrl, bvid, p) {
     return;
   }
 
-  currentVideoId = videoId;
-  currentVideoUrl = videoUrl;
   currentAnalysis = null;
   currentTranscript = null;
   currentTranscriptText = null;
@@ -757,6 +775,8 @@ async function startDigest(videoId, videoUrl, bvid, p) {
     bvid: bvid,
     p: p,
   });
+
+  if (currentVideoId !== videoId) return; // A newer video claimed the panel.
 
   if (!transcriptResult.success) {
     showError(
@@ -804,8 +824,11 @@ async function startDigest(videoId, videoUrl, bvid, p) {
   setupExplainFeature();
   if (currentTranscriptMode !== "original") translateTranscript();
 
-  // Save transcript to cache (without analysis)
-  await saveToCache(videoId);
+  // Save transcript to cache (without analysis). Re-check the video first: a
+  // stale startDigest must never write another video's data under this key.
+  if (currentVideoId === videoId) {
+    await saveToCache(videoId);
+  }
 
   // DON'T run LLM analysis automatically - wait for user to click Overview tab
   // This saves tokens when user just wants to see the transcript
