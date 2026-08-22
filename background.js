@@ -25,6 +25,8 @@ const AI_PROVIDER_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 // chapter genuinely needs, and normal outputs never approach these limits.
 const ANALYSIS_KEY_POINTS_MAX_PER_CHAPTER = 30;
 const ANALYSIS_KEY_POINT_MAX_LENGTH = 200;
+const ANALYSIS_KEY_POINT_SUB_POINTS_MAX_PER_POINT = 5;
+const ANALYSIS_KEY_POINT_SUB_POINT_MAX_LENGTH = 160;
 const debugLog = (...args) => {
   if (DEBUG) console.log(...args);
 };
@@ -51,7 +53,10 @@ async function loadPromptSection(fileName, heading, variables = {}) {
     if (!response.ok) {
       throw new Error(`Could not load prompt file: ${fileName}`);
     }
-    markdown = await response.text();
+    // Normalize line endings so section markers and code fences parse the
+    // same way regardless of how the file was checked out (Windows git
+    // autocrlf can leave CRLF on disk, which breaks \n-based matching).
+    markdown = (await response.text()).replace(/\r\n/g, "\n");
     promptFileCache.set(fileName, markdown);
   }
 
@@ -1115,7 +1120,22 @@ function validateAndFixTimestamps(analysis, maxSeconds) {
       const keyPoints = (
         Array.isArray(chapter?.keyPoints) ? chapter.keyPoints : []
       )
-        .map((point) => safeString(point, ANALYSIS_KEY_POINT_MAX_LENGTH))
+        .map((point) => {
+          const text = safeString(
+            typeof point === "string" ? point : point?.text,
+            ANALYSIS_KEY_POINT_MAX_LENGTH,
+          );
+          if (!text) return null;
+          const subPoints = (
+            Array.isArray(point?.subPoints) ? point.subPoints : []
+          )
+            .map((sub) =>
+              safeString(sub, ANALYSIS_KEY_POINT_SUB_POINT_MAX_LENGTH),
+            )
+            .filter(Boolean)
+            .slice(0, ANALYSIS_KEY_POINT_SUB_POINTS_MAX_PER_POINT);
+          return { text, subPoints };
+        })
         .filter(Boolean)
         .slice(0, ANALYSIS_KEY_POINTS_MAX_PER_CHAPTER);
       return {

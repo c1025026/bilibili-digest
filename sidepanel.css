@@ -609,7 +609,7 @@ body {
 }
 
 /* ============================================================
-   MIND MAP — collapsible two-level tree (chapters -> key points)
+   MIND MAP — collapsible tree (chapters -> key points -> optional sub-points)
    ============================================================ */
 .mindmap-intro {
   font-family: var(--font-reading);
@@ -632,6 +632,12 @@ body {
   color: var(--text-muted);
   padding: 14px 0;
   text-align: center;
+}
+
+.mindmap-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .mindmap-chapter {
@@ -734,6 +740,29 @@ body {
   border-radius: 50%;
   background: var(--accent);
   opacity: 0.55;
+}
+
+.mindmap-subpoints {
+  list-style: none;
+  margin: 2px 0 0 0;
+  padding: 0 0 0 16px;
+}
+
+.mindmap-subpoint {
+  position: relative;
+  font-family: var(--font-reading);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  opacity: 0.85;
+  padding: 3px 0 3px 12px;
+}
+
+.mindmap-subpoint::before {
+  content: "–";
+  position: absolute;
+  left: 0;
+  color: var(--text-muted);
 }
 
 /* ============================================================

@@ -1,0 +1,3 @@
+# Prompt files are parsed with \n-based section/fence matching, so they must
+# stay LF in every checkout regardless of core.autocrlf.
+prompts/*.md text eol=lf

@@ -32,6 +32,7 @@ let analysisGeneration = 0; // Invalidates analysis responses superseded by rege
 let bilibiliTabId = null; // Store the Bilibili tab ID for reliable messaging
 let errorAction = null;
 let mindMapAllExpanded = false; // "全部展开/收起" state for the Mind Map tab
+let mindMapThreeLevelsEnabled = false; // "三层/两层" state for the Mind Map tab
 let mindMapInterval = null; // Polling handle for current-chapter highlighting
 
 // --- Translation state ---
@@ -413,6 +414,11 @@ function setupEventListeners() {
   document
     .getElementById("mindmapToggleAllBtn")
     ?.addEventListener("click", toggleMindMapAll);
+
+  // Mind Map two-level / three-level depth toggle
+  document
+    .getElementById("mindmapDepthBtn")
+    ?.addEventListener("click", toggleMindMapDepth);
 
   // Notes filter buttons
   document.getElementById("notesFilterThis")?.addEventListener("click", () => {
@@ -889,7 +895,7 @@ function renderResults(analysis) {
 }
 
 // ============================================================
-// MIND MAP — collapsible two-level tree (chapters -> key points)
+// MIND MAP — collapsible tree (chapters -> key points -> optional sub-points)
 // ============================================================
 
 /**
@@ -897,9 +903,12 @@ function renderResults(analysis) {
  *
  * Pure helper (no DOM) so it can be unit-tested in Node. Old cached analyses
  * predate keyPoints, so chapters without points fall back to their summary.
+ * Key points may be plain strings (legacy caches) or { text, subPoints }
+ * objects (current prompt); both are normalized here so the renderer only
+ * ever sees the object form.
  *
  * @param {Object} analysis - The analysis from DeepSeek
- * @returns {Array<Object>} - Chapters with displayPoints (key points or summary)
+ * @returns {Array<Object>} - Chapters with displayPoints ({ text, subPoints })
  */
 function buildMindMapModel(analysis) {
   const chapters = Array.isArray(analysis?.chapters) ? analysis.chapters : [];
@@ -910,15 +919,31 @@ function buildMindMapModel(analysis) {
       if (!title) return null;
       const keyPoints = Array.isArray(chapter?.keyPoints)
         ? chapter.keyPoints
-            .map((point) =>
-              typeof point === "string" ? point.trim() : "",
-            )
+            .map((point) => {
+              const text =
+                typeof point === "string" ? point : point?.text;
+              const trimmed =
+                typeof text === "string" ? text.trim() : "";
+              if (!trimmed) return null;
+              const subPoints = Array.isArray(point?.subPoints)
+                ? point.subPoints
+                    .map((sub) =>
+                      typeof sub === "string" ? sub.trim() : "",
+                    )
+                    .filter(Boolean)
+                : [];
+              return { text: trimmed, subPoints };
+            })
             .filter(Boolean)
         : [];
       const summary =
         typeof chapter?.summary === "string" ? chapter.summary.trim() : "";
       const displayPoints =
-        keyPoints.length > 0 ? keyPoints : summary ? [summary] : [];
+        keyPoints.length > 0
+          ? keyPoints
+          : summary
+            ? [{ text: summary, subPoints: [] }]
+            : [];
       return {
         title,
         timestamp:
@@ -934,8 +959,9 @@ function buildMindMapModel(analysis) {
 
 /**
  * Renders the mind map into the Mind Map tab: chapters as level 1
- * (timestamp + title + collapse chevron), one-line key points as level 2.
- * Clicking a chapter or a point seeks to that chapter's start time.
+ * (timestamp + title + collapse chevron), key points as level 2, and
+ * optional sub-points as level 3 (shown only when the depth toggle is on).
+ * Clicking a chapter or any point seeks to that chapter's start time.
  */
 function renderMindMap(analysis) {
   const mindmapList = document.getElementById("mindmapList");
@@ -944,6 +970,9 @@ function renderMindMap(analysis) {
 
   const model = buildMindMapModel(analysis);
   const hasContent = model.some((chapter) => chapter.displayPoints.length > 0);
+  const hasThreeLevels = model.some((chapter) =>
+    chapter.displayPoints.some((point) => point.subPoints.length > 0),
+  );
 
   // The intro only belongs between chapters that carry no points at all;
   // an empty list already shows its own placeholder.
@@ -952,6 +981,7 @@ function renderMindMap(analysis) {
   mindmapList.innerHTML = "";
   if (model.length === 0) {
     mindmapList.innerHTML = '<li class="mindmap-empty">暂无可展示的章节。</li>';
+    updateMindMapDepthButton(false);
     updateMindMapToggleLabel();
     return;
   }
@@ -999,8 +1029,20 @@ function renderMindMap(analysis) {
     chapter.displayPoints.forEach((point) => {
       const pointLi = document.createElement("li");
       pointLi.className = "mindmap-point";
-      pointLi.textContent = point;
+      pointLi.textContent = point.text;
       points.appendChild(pointLi);
+
+      if (point.subPoints.length > 0) {
+        const subPoints = document.createElement("ul");
+        subPoints.className = "mindmap-subpoints";
+        point.subPoints.forEach((sub) => {
+          const subLi = document.createElement("li");
+          subLi.className = "mindmap-subpoint";
+          subLi.textContent = sub;
+          subPoints.appendChild(subLi);
+        });
+        pointLi.appendChild(subPoints);
+      }
     });
     li.appendChild(points);
 
@@ -1013,6 +1055,7 @@ function renderMindMap(analysis) {
   });
 
   mindmapList.appendChild(fragment);
+  updateMindMapDepthButton(hasThreeLevels);
   updateMindMapToggleLabel();
 }
 
@@ -1052,6 +1095,40 @@ function updateMindMapToggleLabel() {
     chapters.length > 0 &&
     Array.from(chapters).every((li) => li.classList.contains("expanded"));
   btn.textContent = allExpanded ? "全部收起" : "全部展开";
+}
+
+/**
+ * Toggles between the two-level view (chapters -> key points) and the
+ * optional three-level view (chapters -> key points -> sub-points).
+ */
+function toggleMindMapDepth() {
+  mindMapThreeLevelsEnabled = !mindMapThreeLevelsEnabled;
+  updateMindMapDepthButton(true);
+}
+
+/**
+ * Shows/hides the depth toggle and applies the current depth preference.
+ * The third level is always optional: the button only appears when the
+ * analysis actually carries sub-points.
+ */
+function updateMindMapDepthButton(hasThreeLevels) {
+  const btn = document.getElementById("mindmapDepthBtn");
+  if (!btn) return;
+  if (!hasThreeLevels) {
+    btn.style.display = "none";
+    return;
+  }
+  btn.style.display = "inline-block";
+  btn.textContent = mindMapThreeLevelsEnabled ? "两层" : "三层";
+  btn.setAttribute("aria-pressed", String(mindMapThreeLevelsEnabled));
+  btn.title = mindMapThreeLevelsEnabled
+    ? "收起第三层细节，仅显示章节与关键观点"
+    : "展开关键观点下的第三层细节";
+  document
+    .querySelectorAll("#mindmapList .mindmap-subpoints")
+    .forEach((list) => {
+      list.style.display = mindMapThreeLevelsEnabled ? "" : "none";
+    });
 }
 
 /**

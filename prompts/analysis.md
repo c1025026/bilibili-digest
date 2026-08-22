@@ -24,6 +24,7 @@ KEY POINTS RULES:
 - The NUMBER of points is decided by the content itself: a simple chapter may have 1 point, a dense chapter may have several. Never pad to hit a fixed count, and never drop real ideas to stay short - quality over quantity.
 - Each point must accurately capture one core idea, claim, turn, or conclusion of that chapter, and must stand on its own without the transcript.
 - The chapter titles and key points together should reconstruct the video's logic flow: later chapters should clearly build on, contrast with, or follow from earlier ones.
+- OPTIONAL THIRD LEVEL (subPoints): A keyPoint MAY carry 1-3 short "subPoints" ONLY when the two-level view (chapters -> keyPoints) genuinely cannot carry the idea on its own - e.g. a conclusion backed by distinct facts, figures, or examples. Use this sparingly and never pad: when a point is self-explanatory, omit subPoints. A subPoint is a short supporting detail, never a verbatim quote, never a restatement of the keyPoint, and never a separate idea that deserves its own keyPoint.
 - keyPoints (distilled Chinese insights) and keyQuotes (the speaker's verbatim words) are different things. Do NOT mix them: quotes must stay exactly as spoken and un-translated; keyPoints are your own concise Chinese distillation.
 
 For quotes, focus on:
@@ -80,7 +81,15 @@ Output JSON (no markdown fences):
       "timestamp": "0:00",
       "timestampSeconds": 0,
       "summary": "What this section covers",
-      "keyPoints": ["First distilled one-sentence insight", "Second distilled one-sentence insight"]
+      "keyPoints": [
+        {
+          "text": "First distilled one-sentence insight",
+          "subPoints": ["Optional short supporting fact 1", "Optional short supporting fact 2"]
+        },
+        {
+          "text": "Second distilled one-sentence insight"
+        }
+      ]
     }
   ],
   "keyQuotes": [
@@ -88,6 +97,8 @@ Output JSON (no markdown fences):
   ],
   "keyMoments": [0, 150, 300]
 }
+
+subPoints is OPTIONAL - omit it when a key point is already self-explanatory.
 
 CRITICAL:
 - timestamp: The [M:SS] from the transcript line (e.g., "2:30")
