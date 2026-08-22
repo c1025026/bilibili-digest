@@ -364,15 +364,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.action === "analyzeTranscript") {
-    // Pass video duration to help the AI validate timestamps
-    handleAnalyzeTranscript(
-      message.transcriptText,
-      message.videoTitle,
-      message.channelName,
-      message.videoDescription,
-      message.videoDuration,
-      message.videoId,
-    )
+    // Pass video duration to help the AI validate timestamps. enqueueAnalysis
+    // tracks the job so results survive the side panel closing (user leaves
+    // the video page) and duplicate requests join the running job instead of
+    // spending tokens again.
+    enqueueAnalysis({
+      transcriptText: message.transcriptText,
+      videoTitle: message.videoTitle,
+      channelName: message.channelName,
+      videoDescription: message.videoDescription,
+      videoDuration: message.videoDuration,
+      videoId: message.videoId,
+      generation: Number(message.generation) || 0,
+    })
       .then(sendResponse)
       .catch((err) => sendResponse({ error: err.message }));
     return true;
@@ -1015,6 +1019,185 @@ function parseLooseJson(text) {
 // ============================================================
 // DEEPSEEK ANALYSIS
 // ============================================================
+
+/**
+ * Tracks in-flight transcript analyses. The side panel is destroyed when the
+ * user leaves the video page, so the panel cannot be the only owner of an
+ * analysis request: the service worker keeps running the LLM call and must
+ * persist the result itself. The registry also lets a freshly reopened panel
+ * join an existing job instead of spending tokens on a duplicate request.
+ *
+ * Keyed by videoId. A newer generation or changed transcript supersedes the
+ * running job; a superseded job's result is never persisted.
+ */
+const analysisJobs = new Map();
+
+/**
+ * Enqueues (or joins) a transcript analysis job.
+ *
+ * Join rule: same videoId, same transcriptText, and the incoming generation is
+ * not newer than the running job's -> return the existing promise without
+ * starting a new LLM call.
+ * Supersede rule: otherwise -> start a new job; the superseded job's result is
+ * discarded (never persisted), so a regeneration cannot be clobbered by the
+ * run it replaced.
+ *
+ * @returns {Promise<Object>} - { success, analysis } or { success: false, error }
+ */
+async function enqueueAnalysis({
+  transcriptText,
+  videoTitle,
+  channelName,
+  videoDescription,
+  videoDuration,
+  videoId,
+  generation = 0,
+}) {
+  const existing = analysisJobs.get(videoId);
+  if (
+    existing &&
+    existing.transcriptText === transcriptText &&
+    generation <= existing.generation
+  ) {
+    debugLog(
+      "[Bilibili Digest BG] Joining running analysis job:",
+      videoId,
+      "generation",
+      generation,
+    );
+    return existing.promise;
+  }
+
+  // A completed analysis for this exact transcript may already be cached: the
+  // background can finish a job while no panel is open, or while a reopened
+  // panel is holding stale in-memory state. Hand the cached result back
+  // instead of spending tokens on a duplicate generation. Regeneration never
+  // hits this path because it clears the cache entry before re-analyzing.
+  try {
+    const cacheKey = `digest_${videoId}`;
+    const stored = await chrome.storage.local.get(cacheKey);
+    const cached = stored[cacheKey];
+    if (cached?.analysis && cached.transcriptTimestamped === transcriptText) {
+      debugLog("[Bilibili Digest BG] Returning cached analysis for:", videoId);
+      return { success: true, analysis: cached.analysis };
+    }
+  } catch (cacheError) {
+    console.error("[Bilibili Digest BG] Analysis cache check failed:", cacheError);
+  }
+
+  // Re-check the registry after the async cache read: another request may have
+  // started a job for this video while we were checking the cache.
+  const afterCheck = analysisJobs.get(videoId);
+  if (
+    afterCheck &&
+    afterCheck.transcriptText === transcriptText &&
+    generation <= afterCheck.generation
+  ) {
+    return afterCheck.promise;
+  }
+
+  debugLog(
+    "[Bilibili Digest BG] Starting analysis job:",
+    videoId,
+    "generation",
+    generation,
+    existing ? "(supersedes running job)" : "",
+  );
+
+  const jobGeneration = generation;
+  const promise = (async () => {
+    let result;
+    try {
+      result = await handleAnalyzeTranscript(
+        transcriptText,
+        videoTitle,
+        channelName,
+        videoDescription,
+        videoDuration,
+        videoId,
+      );
+    } catch (error) {
+      result = {
+        success: false,
+        error: error.message || String(error),
+        message: "Analysis failed unexpectedly.",
+      };
+    }
+
+    // Only the job that is still current for this video may persist. A
+    // superseded job still resolves to its own callers (e.g. a panel that
+    // joined before a regeneration), but never writes to the cache. Both the
+    // generation and the promise identity must match: two jobs can share a
+    // generation number when the transcript changed without a regeneration
+    // (e.g. a fresh panel re-fetched changed subtitles).
+    const current = analysisJobs.get(videoId);
+    if (
+      current &&
+      current.generation === jobGeneration &&
+      current.promise === promise
+    ) {
+      if (result.success) {
+        try {
+          await persistAnalysisToCache(videoId, result.analysis, promise);
+        } catch (persistError) {
+          console.error(
+            "[Bilibili Digest BG] Failed to persist analysis:",
+            persistError,
+          );
+        }
+      } else {
+        debugLog(
+          "[Bilibili Digest BG] Analysis failed for:",
+          videoId,
+          result.error,
+        );
+      }
+    }
+    return result;
+  })();
+
+  analysisJobs.set(videoId, {
+    generation: jobGeneration,
+    transcriptText,
+    promise,
+  });
+  promise.finally(() => {
+    // Drop the entry only if it wasn't superseded in the meantime.
+    if (analysisJobs.get(videoId)?.promise === promise) {
+      analysisJobs.delete(videoId);
+    }
+  });
+
+  return promise;
+}
+
+/**
+ * Writes a completed analysis into the video's cached digest entry.
+ *
+ * The transcript is cached before analysis can start, so the entry normally
+ * exists; if it is missing (e.g. the very first cache write is still in
+ * flight), skip silently — any open panel still receives the result and saves
+ * it through its own cache path.
+ */
+async function persistAnalysisToCache(videoId, analysis, jobPromise) {
+  if (!videoId || !analysis) return;
+  const key = `digest_${videoId}`;
+  const stored = await chrome.storage.local.get(key);
+  const cached = stored[key];
+  if (!cached || !cached.transcript) return;
+  // Re-confirm this job is still the current one for the video right before
+  // writing, so a superseded job can never persist over a newer generation.
+  const current = analysisJobs.get(videoId);
+  if (current?.promise !== jobPromise) return;
+  await chrome.storage.local.set({
+    [key]: {
+      ...cached,
+      analysis,
+      timestamp: Date.now(),
+    },
+  });
+  debugLog("[Bilibili Digest BG] Persisted analysis to cache:", videoId);
+}
 
 /**
  * Sends the transcript to DeepSeek for analysis.

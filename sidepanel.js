@@ -1545,6 +1545,7 @@ async function triggerAnalysis() {
       videoDescription: currentVideoDescription,
       videoDuration: currentVideoDuration,
       videoId: currentVideoId,
+      generation,
     });
 
     // Ignore responses from runs superseded by regeneration or a video change.
@@ -1900,19 +1901,31 @@ async function saveToCache(videoId) {
       }
     }
 
+    // Merge with the existing cache entry. The background persists a completed
+    // analysis on its own (so it survives the panel closing), and this instance
+    // may not have loaded that analysis into memory yet when another save lands
+    // (e.g. a translation batch finishing). Never clobber cached data we don't
+    // currently hold in memory.
+    const cacheKey = `digest_${videoId}`;
+    const stored = await chrome.storage.local.get(cacheKey);
+    const existing = stored[cacheKey] || {};
+
     const cacheData = {
-      analysis: currentAnalysis, // May be null if not yet analyzed
-      transcript: currentTranscript,
-      transcriptText: currentTranscriptText,
-      transcriptTimestamped: currentTranscriptTimestamped,
-      transcriptLanguage: currentTranscriptLanguage,
-      videoTitle: currentVideoTitle,
-      channelName: currentChannelName,
+      ...existing,
+      analysis: currentAnalysis ?? existing.analysis ?? null, // May be null if not yet analyzed
+      transcript: currentTranscript ?? existing.transcript ?? null,
+      transcriptText: currentTranscriptText ?? existing.transcriptText ?? null,
+      transcriptTimestamped:
+        currentTranscriptTimestamped ?? existing.transcriptTimestamped ?? null,
+      transcriptLanguage:
+        currentTranscriptLanguage ?? existing.transcriptLanguage ?? null,
+      videoTitle: currentVideoTitle || existing.videoTitle || "",
+      channelName: currentChannelName || existing.channelName || "",
       paragraphCache: paragraphCacheForVideo,
       timestamp: Date.now(),
     };
 
-    await chrome.storage.local.set({ [`digest_${videoId}`]: cacheData });
+    await chrome.storage.local.set({ [cacheKey]: cacheData });
     debugLog(
       "Saved to cache:",
       videoId,
