@@ -44,6 +44,7 @@
         <button class="tab active" data-tab="transcript">字幕</button>
         <button class="tab" data-tab="overview">概览</button>
         <button class="tab" data-tab="mindmap">结构</button>
+        <button class="tab" data-tab="chat">对话</button>
         <button class="tab" data-tab="notes">笔记</button>
       </div>
     </div>
@@ -241,6 +242,80 @@
                 打开此标签页时会生成章节与关键观点…
               </li>
             </ul>
+          </div>
+        </div>
+
+        <!-- TAB: Chat (requires the shared structure analysis) -->
+        <div class="tab-panel" data-panel="chat">
+          <div class="section chat-section">
+            <div class="section-header chat-header">
+              <div class="section-title">视频对话</div>
+              <button
+                class="enhance-btn"
+                id="clearChatBtn"
+                type="button"
+                disabled
+              >
+                清除对话
+              </button>
+            </div>
+
+            <div class="chat-gate" id="chatGate" style="display: none">
+              <div class="chat-gate-copy" id="chatGateText">
+                此视频还没有结构总结。是否先生成后再提问？
+              </div>
+              <div class="chat-gate-actions">
+                <button
+                  class="chat-primary-btn"
+                  id="chatGenerateAnalysisBtn"
+                  type="button"
+                >
+                  先生成结构总结
+                </button>
+                <button
+                  class="enhance-btn"
+                  id="chatDismissGateBtn"
+                  type="button"
+                >
+                  暂不
+                </button>
+              </div>
+            </div>
+
+            <div
+              class="chat-messages"
+              id="chatMessages"
+              role="log"
+              aria-live="polite"
+              aria-relevant="additions"
+            ></div>
+
+            <form class="chat-composer" id="chatForm">
+              <label class="chat-input-label" for="chatInput">
+                询问这个视频的内容
+              </label>
+              <textarea
+                id="chatInput"
+                class="chat-input"
+                rows="3"
+                maxlength="4000"
+                placeholder="先完成结构总结，再输入问题…"
+                disabled
+              ></textarea>
+              <div class="chat-composer-footer">
+                <span class="chat-status" id="chatStatus" role="status">
+                  Enter 发送，Shift + Enter 换行
+                </span>
+                <button
+                  class="chat-primary-btn"
+                  id="chatSendBtn"
+                  type="submit"
+                  disabled
+                >
+                  发送
+                </button>
+              </div>
+            </form>
           </div>
         </div>
 

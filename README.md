@@ -2,13 +2,14 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-Turn every Bilibili video into a resource for deep learning. Bilibili Digest brings transcripts, bilingual translation, AI overviews, explanations, and timestamped notes into one Chrome side panel, so you can study ideas and language without losing your place.
+Turn every Bilibili video into a resource for deep learning. Bilibili Digest brings transcripts, bilingual translation, AI overviews, video conversations, explanations, and timestamped notes into one Chrome side panel, so you can study ideas and language without losing your place.
 
 - Turn captions into a readable, searchable learning resource.
 - Export either built-in or speech-recognized captions as a timestamped SRT file.
 - Learn languages with the original transcript, an English translation, or an aligned bilingual view.
 - English speech-recognized transcripts expose explicit **English / Chinese / Bilingual** display modes.
 - Build understanding with an AI overview, chapters, key quotes, and selected-text explanations.
+- Ask follow-up questions grounded in the full timestamped transcript and structure overview, with automatically saved conversation history and DeepSeek context-cache usage shown per answer.
 - The Overview tab shows descriptive chapter titles and summaries; the Structure tab uses short sentences that convey both each chapter's content and its role in the progression, and keeps the overview title when chapters are parallel. A per-video sidebar option (auto/yes/no) controls whether structure titles are customized.
 - Skim a video's logic with a collapsible structure tree (chapters → key points → optional details).
 - Navigate long videos by clicking timestamps in the transcript, overview, or notes.
@@ -32,6 +33,12 @@ DeepSeek ASR is billed by audio duration, not by chat tokens. DeepSeek's Chinese
 Generated transcripts are still text. A later overview, translation, or explanation uses DeepSeek chat tokens in the normal way. The 30-second split and concurrent batches affect request count and processing time, not the total ASR duration billed.
 
 Before showing the estimate, the extension reads DeepSeek's official Chinese pricing page and caches the rates for six hours. If that page is unavailable or changes format, it falls back to built-in CNY rates without blocking recognition. The final charge is always the amount billed by DeepSeek. See the official [Speech to Text guide](https://api-docs.deepseek.com/zh-cn/guides/asr) and [pricing page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) before processing a long video.
+
+### Video chat and context caching
+
+The Chat tab requires a completed structure overview. Each question uses the full timestamped transcript, the structure overview, and recent conversation history. Conversation records are saved per video and part in Chrome local storage and can be cleared without deleting subtitles, summaries, translations, or notes.
+
+Every new question still invokes the model and produces billed output. DeepSeek automatically caches matching input prefixes, so an append-only follow-up conversation can reuse the unchanged transcript and overview at the cached-input rate. The first request and requests after regenerating the transcript or structure may not hit. Caching is best-effort, not guaranteed; each answer shows the cache-hit and cache-miss input token counts reported by DeepSeek.
 
 ## Install with your coding agent
 
@@ -70,7 +77,7 @@ Because this is an unpacked extension, it does not update automatically. After d
 
 Bilibili Digest needs one key under your own provider account:
 
-1. A **DeepSeek API key** for overviews, explanations, translation, automatic note polishing, and optional speech recognition.
+1. A **DeepSeek API key** for overviews, video conversations, explanations, translation, automatic note polishing, and optional speech recognition.
 
 Built-in subtitles come directly from Bilibili's official APIs. Speech recognition uses the same DeepSeek API key.
 

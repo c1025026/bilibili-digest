@@ -15,7 +15,7 @@ const YTD_OPTIONS = (() => {
       providerBadge: "Supported in this version",
       deepseekApiKeyLabel: "DeepSeek API key",
       deepseekHelp:
-        "Bilibili Digest uses DeepSeek V4 Flash for overviews, explanations, translation, and note polishing. ",
+        "Bilibili Digest uses DeepSeek V4 Flash for overviews, video conversations, explanations, translation, and note polishing. ",
       deepseekLink: "Create a DeepSeek API key",
       deepseekHelpSuffix: ".",
       asrEnabledLabel:
@@ -23,7 +23,7 @@ const YTD_OPTIONS = (() => {
       asrEnabledHelp:
         "When you confirm speech recognition, short audio chunks are sent to DeepSeek's ASR API. ASR is billed by audio duration, not by chat tokens.",
       privacyNote:
-        "When you use AI features, DeepSeek receives the video transcript and relevant video context. If you confirm speech recognition, DeepSeek also receives short audio chunks. Review DeepSeek's terms and pricing before saving.",
+        "When you use AI features, DeepSeek receives the video transcript, relevant video context, and any conversation messages you submit. If you confirm speech recognition, DeepSeek also receives short audio chunks. Review DeepSeek's terms and pricing before saving.",
       saveSettings: "Save settings",
       localRemix: "Local remix",
       customizationTitle: "Want to use another AI model?",
@@ -46,8 +46,8 @@ const YTD_OPTIONS = (() => {
       copyCustomizationPrompt: "Copy edited prompt",
       localData: "Local data",
       localDataHelp:
-        "Digests, translations, and notes are stored only in this Chrome profile. You can remove them at any time.",
-      clearCache: "Clear cached digests",
+        "Digests, conversations, translations, and notes are stored only in this Chrome profile. You can remove them at any time.",
+      clearCache: "Clear cached digests and conversations",
       deleteNotes: "Delete all notes",
       resetData: "Reset extension data",
       footer:
@@ -66,7 +66,7 @@ const YTD_OPTIONS = (() => {
         `Cleared ${count} cached digest${count === 1 ? "" : "s"}.`,
       notesDeleted: "Deleted all saved notes.",
       resetConfirm:
-        "Delete API keys, cached digests, translations, and saved notes from this Chrome profile?",
+        "Delete API keys, cached digests, conversations, translations, and saved notes from this Chrome profile?",
       allDataDeleted: "All Bilibili Digest data was deleted.",
       settingsLoadFailed:
         "Could not load saved settings. You can still preview this page.",
@@ -82,14 +82,14 @@ const YTD_OPTIONS = (() => {
       providerBadge: "当前版本支持",
       deepseekApiKeyLabel: "DeepSeek API 密钥",
       deepseekHelp:
-        "Bilibili Digest 使用 DeepSeek V4 Flash 生成概览、解释内容、翻译字幕和润色笔记。",
+        "Bilibili Digest 使用 DeepSeek V4 Flash 生成概览、回答视频问题、解释内容、翻译字幕和润色笔记。",
       deepseekLink: "创建 DeepSeek API 密钥",
       deepseekHelpSuffix: "。",
       asrEnabledLabel: "视频没有字幕时，允许进行语音识别",
       asrEnabledHelp:
         "确认语音识别后，短音频分片会发送给 DeepSeek ASR。ASR 按音频时长计费，不按聊天 token 计费。",
       privacyNote:
-        "使用 AI 功能时，DeepSeek 会收到视频字幕及相关视频上下文。确认语音识别后，DeepSeek 还会收到短音频分片。保存前请查看 DeepSeek 的服务条款和价格。",
+        "使用 AI 功能时，DeepSeek 会收到视频字幕、相关视频上下文和你提交的对话消息。确认语音识别后，DeepSeek 还会收到短音频分片。保存前请查看 DeepSeek 的服务条款和价格。",
       saveSettings: "保存设置",
       localRemix: "本地改造",
       customizationTitle: "想使用其他 AI 模型？",
@@ -111,8 +111,8 @@ const YTD_OPTIONS = (() => {
       copyCustomizationPrompt: "复制编辑后的提示词",
       localData: "本地数据",
       localDataHelp:
-        "摘要、翻译和笔记仅保存在当前 Chrome 个人资料中。你可以随时删除。",
-      clearCache: "清除缓存的摘要",
+        "摘要、对话、翻译和笔记仅保存在当前 Chrome 个人资料中。你可以随时删除。",
+      clearCache: "清除缓存摘要和对话",
       deleteNotes: "删除全部笔记",
       resetData: "重置扩展数据",
       footer:
@@ -129,7 +129,7 @@ const YTD_OPTIONS = (() => {
       clearedDigests: ({ count }) => `已清除 ${count} 条缓存摘要。`,
       notesDeleted: "已删除全部已保存的笔记。",
       resetConfirm:
-        "要从当前 Chrome 个人资料中删除 API 密钥、缓存摘要、翻译和已保存的笔记吗？",
+        "要从当前 Chrome 个人资料中删除 API 密钥、缓存摘要、对话、翻译和已保存的笔记吗？",
       allDataDeleted: "已删除全部 Bilibili Digest 数据。",
       settingsLoadFailed: "无法加载已保存的设置，但你仍可预览此页面。",
     },
@@ -473,11 +473,17 @@ const YTD_OPTIONS = (() => {
 
     async function clearCachedDigests() {
       const all = await storage.get(null);
+      const digestKeys = Object.keys(all).filter((key) =>
+        key.startsWith("digest_"),
+      );
       const keys = Object.keys(all).filter(
-        (key) => key.startsWith("digest_") || key.startsWith("asr_"),
+        (key) =>
+          key.startsWith("digest_") ||
+          key.startsWith("asr_") ||
+          key.startsWith("chat_"),
       );
       if (keys.length) await storage.remove(keys);
-      setStatus(dataStatus, "clearedDigests", { count: keys.length });
+      setStatus(dataStatus, "clearedDigests", { count: digestKeys.length });
     }
 
     async function clearNotes() {

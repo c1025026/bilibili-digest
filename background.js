@@ -28,6 +28,11 @@ const ANALYSIS_KEY_POINT_MAX_LENGTH = 200;
 const ANALYSIS_KEY_POINT_SUB_POINTS_MAX_PER_POINT = 5;
 const ANALYSIS_KEY_POINT_SUB_POINT_MAX_LENGTH = 160;
 const ANALYSIS_STRUCTURE_TITLE_MAX_LENGTH = 300;
+const CHAT_STORAGE_PREFIX = "chat_";
+const CHAT_MAX_STORED_MESSAGES = 100;
+const CHAT_MAX_CONTEXT_MESSAGES = 20;
+const CHAT_MAX_MESSAGE_LENGTH = 20_000;
+const CHAT_MAX_QUESTION_LENGTH = 4_000;
 // The structure-title rename pass only sees the finalized chapter list, so it
 // is small and fast; a shorter hard timeout keeps total digest latency bounded.
 const AI_STRUCTURE_RENAME_HARD_TIMEOUT_MS = 60_000;
@@ -75,6 +80,31 @@ function withTimeout(promise, timeoutMs, message) {
       },
     );
   });
+}
+
+function normalizeAiUsage(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const readCount = (value) => {
+    const count = Number(value);
+    return Number.isFinite(count) && count >= 0 ? Math.floor(count) : 0;
+  };
+  const promptTokens = readCount(usage.promptTokens ?? usage.prompt_tokens);
+  const completionTokens = readCount(
+    usage.completionTokens ?? usage.completion_tokens,
+  );
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens:
+      readCount(usage.totalTokens ?? usage.total_tokens) ||
+      promptTokens + completionTokens,
+    promptCacheHitTokens: readCount(
+      usage.promptCacheHitTokens ?? usage.prompt_cache_hit_tokens,
+    ),
+    promptCacheMissTokens: readCount(
+      usage.promptCacheMissTokens ?? usage.prompt_cache_miss_tokens,
+    ),
+  };
 }
 
 // Prevent the Bilibili content script from reading API keys or cached data.
@@ -242,7 +272,7 @@ async function requestAiCompletion({
       throw error;
     }
 
-    return { text, settings };
+    return { text, settings, usage: normalizeAiUsage(data.usage) };
   } catch (error) {
     if (timeoutKind === "idle") {
       const timeoutError = new Error(
@@ -491,6 +521,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     })
       .then(sendResponse)
       .catch((err) => sendResponse({ error: err.message }));
+    return true;
+  }
+
+  if (message.action === "chatWithVideo") {
+    handleChatWithVideo(message.videoId, message.question)
+      .then(sendResponse)
+      .catch((err) =>
+        sendResponse({
+          success: false,
+          error: err.message,
+          code: err.code || "CHAT_FAILED",
+        }),
+      );
     return true;
   }
 
@@ -1970,6 +2013,200 @@ async function handleAnalyzeTranscript(
   }
 }
 
+// ============================================================
+// VIDEO CHAT
+// ============================================================
+
+function chatStorageKey(videoId) {
+  return `${CHAT_STORAGE_PREFIX}${videoId}`;
+}
+
+function createChatMessageId() {
+  if (typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+}
+
+function normalizeChatMessage(message) {
+  const role =
+    message?.role === "assistant" || message?.role === "user"
+      ? message.role
+      : "";
+  const content =
+    typeof message?.content === "string"
+      ? message.content.trim().slice(0, CHAT_MAX_MESSAGE_LENGTH)
+      : "";
+  if (!role || !content) return null;
+
+  const createdAt = Number(message?.createdAt);
+  return {
+    id:
+      typeof message?.id === "string" && message.id
+        ? message.id
+        : createChatMessageId(),
+    role,
+    content,
+    createdAt:
+      Number.isFinite(createdAt) && createdAt > 0 ? createdAt : Date.now(),
+    ...(role === "assistant" && message?.usage
+      ? { usage: normalizeAiUsage(message.usage) }
+      : {}),
+  };
+}
+
+function normalizeChatRecord(record) {
+  const messages = (
+    Array.isArray(record?.messages) ? record.messages : []
+  )
+    .map(normalizeChatMessage)
+    .filter(Boolean)
+    .slice(-CHAT_MAX_STORED_MESSAGES);
+  const updatedAt = Number(record?.updatedAt);
+  return {
+    messages,
+    updatedAt:
+      Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : Date.now(),
+  };
+}
+
+async function loadChatRecord(videoId) {
+  const key = chatStorageKey(videoId);
+  const stored = await chrome.storage.local.get(key);
+  return normalizeChatRecord(stored[key]);
+}
+
+async function saveChatRecord(videoId, record) {
+  const normalized = normalizeChatRecord(record);
+  normalized.updatedAt = Date.now();
+  await chrome.storage.local.set({
+    [chatStorageKey(videoId)]: normalized,
+  });
+  return normalized;
+}
+
+function buildChatCompletionMessages(systemPrompt, history) {
+  const recentHistory = (
+    Array.isArray(history) ? history : []
+  )
+    .map(normalizeChatMessage)
+    .filter(Boolean)
+    .slice(-CHAT_MAX_CONTEXT_MESSAGES)
+    .map(({ role, content }) => ({ role, content }));
+  return [{ role: "system", content: systemPrompt }, ...recentHistory];
+}
+
+async function handleChatWithVideo(videoId, question) {
+  const normalizedQuestion =
+    typeof question === "string" ? question.trim() : "";
+  if (!videoId || !normalizedQuestion) {
+    return {
+      success: false,
+      code: "INVALID_CHAT_REQUEST",
+      error: "问题和视频信息不能为空。",
+    };
+  }
+  if (normalizedQuestion.length > CHAT_MAX_QUESTION_LENGTH) {
+    return {
+      success: false,
+      code: "CHAT_QUESTION_TOO_LONG",
+      error: `问题不能超过 ${CHAT_MAX_QUESTION_LENGTH} 个字符。`,
+    };
+  }
+
+  try {
+    const digestKey = `digest_${videoId}`;
+    const stored = await chrome.storage.local.get(digestKey);
+    const cached = stored[digestKey];
+    if (
+      !cached?.transcriptTimestamped ||
+      !Array.isArray(cached?.analysis?.chapters) ||
+      cached.analysis.chapters.length === 0
+    ) {
+      return {
+        success: false,
+        code: "ANALYSIS_REQUIRED",
+        error: "请先生成结构总结，再开始对话。",
+      };
+    }
+
+    const record = await loadChatRecord(videoId);
+    record.messages.push({
+      id: createChatMessageId(),
+      role: "user",
+      content: normalizedQuestion,
+      createdAt: Date.now(),
+    });
+    await saveChatRecord(videoId, record);
+
+    const promptVariables = {
+      videoTitle: cached.videoTitle || "Unknown",
+      channelName: cached.channelName || "Unknown",
+      videoDescription: cached.videoDescription || "No description available",
+      analysisJson: JSON.stringify(cached.analysis, null, 2),
+      transcriptText: cached.transcriptTimestamped,
+    };
+    const systemPrompt = await loadPromptSection(
+      "chat.md",
+      "System prompt",
+      promptVariables,
+    );
+    const messages = buildChatCompletionMessages(
+      systemPrompt,
+      record.messages,
+    );
+
+    const { text, usage } = await requestAiCompletion({
+      maxTokens: 2048,
+      temperature: 0.3,
+      messages,
+    });
+    const assistantMessage = normalizeChatMessage({
+      id: createChatMessageId(),
+      role: "assistant",
+      content: text,
+      createdAt: Date.now(),
+      usage,
+    });
+    record.messages.push(assistantMessage);
+    await saveChatRecord(videoId, record);
+
+    return {
+      success: true,
+      message: assistantMessage,
+      usage,
+    };
+  } catch (error) {
+    console.error("[Bilibili Digest] Video chat error:", error);
+    if (error.code === "NO_AI_KEY") {
+      return {
+        success: false,
+        code: "NO_AI_KEY",
+        error: "请先在设置中填写 DeepSeek API 密钥。",
+      };
+    }
+    if (error.status === 401) {
+      return {
+        success: false,
+        code: "INVALID_AI_KEY",
+        error: "DeepSeek 拒绝了 API 密钥，请检查设置。",
+      };
+    }
+    if (error.status === 429) {
+      return {
+        success: false,
+        code: "RATE_LIMITED",
+        error: "DeepSeek 当前请求受限，请稍后再试。",
+      };
+    }
+    return {
+      success: false,
+      code: error.code || "CHAT_FAILED",
+      error: error.message || "对话请求失败。",
+    };
+  }
+}
+
 /**
  * Validates all timestamps in the analysis and fixes any that exceed video duration.
  * This is a safety net to prevent hallucinated timestamps from reaching the UI.
@@ -2825,4 +3062,8 @@ globalThis.__YTD_TRANSLATION_TESTING__ = {
   addStructureTitles,
   handleApplyStructureTitles,
   getStructureTitleMode,
+  normalizeAiUsage,
+  normalizeChatRecord,
+  buildChatCompletionMessages,
+  handleChatWithVideo,
 };

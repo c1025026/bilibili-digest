@@ -15,6 +15,7 @@ Depending on the feature you use, Bilibili Digest handles:
 - text you select in the transcript and nearby transcript context;
 - transcript context around a timestamped note;
 - content you ask to translate;
+- video questions and cached conversation history;
 - notes you save;
 - DeepSeek configuration, including the API key; and
 - cached transcript, digest, and translation results.
@@ -30,6 +31,7 @@ Bilibili Digest requests subtitles, audio stream metadata, and video metadata di
 The published version sends AI feature content to DeepSeek V4 Flash at `https://api.deepseek.com`:
 
 - transcript plus relevant title, UP 主, description, or duration for an overview;
+- the complete timestamped transcript, structured overview, recent conversation, and your new question when you use video chat;
 - selected text plus nearby transcript context for an explanation;
 - small semantic transcript batches for progressive translation;
 - nearby transcript context and video metadata when polishing a saved note.
@@ -52,6 +54,7 @@ Bilibili Digest uses Chrome's local extension storage, not a Bilibili Digest clo
 - DeepSeek settings and the API key remain on the device in Chrome's extension storage.
 - Saved notes remain until you delete them or remove/clear the extension's data. The extension keeps up to 100 notes.
 - Recent transcript, digest, and per-segment translation cache entries are stored locally. The cache is limited to 20 videos, and entries older than 30 days are removed when the side panel opens.
+- Video conversation history is stored separately per video and part so it can be restored after the side panel closes. Each conversation keeps up to 100 messages and follows the 20-video, 30-day cache lifecycle. Clearing a conversation removes only that video's chat record.
 - Speech-recognition chunk checkpoints and the resulting transcript are stored locally so a failed or cancelled job can resume without re-recognizing completed chunks. Clearing cached digests also removes these checkpoints.
 
 Chrome extension storage is not a password vault. Anyone with sufficient access to your browser profile or device may be able to recover locally stored keys or content. Use scoped keys where providers support them, set spending limits, and rotate or revoke a key if the device or browser profile is compromised.
@@ -76,7 +79,7 @@ Bilibili Digest uses Chrome permissions for these purposes:
 - `declarativeNetRequestWithHostAccess`: add the Bilibili referrer/origin to audio CDN requests under the documented Bilibili audio hosts.
 - Bilibili host access: read the active video's URL and metadata and provide timestamp controls.
 - Bilibili API and audio CDN host access: retrieve video metadata, subtitles, and the user-confirmed audio stream.
-- DeepSeek host access: provide AI overviews, explanations, translation, note polishing, and explicitly confirmed speech recognition.
+- DeepSeek host access: provide AI overviews, video conversations, explanations, translation, note polishing, and explicitly confirmed speech recognition.
 - DeepSeek documentation host access: read the official pricing page when refreshing the ASR cost estimate. No user content or API key is sent to this documentation host.
 
 Bilibili Digest does not use these permissions to monitor general browsing activity.

@@ -41,6 +41,12 @@ let mindMapAllExpanded = false; // "全部展开/收起" state for the Mind Map 
 let mindMapThreeLevelsEnabled = false; // "三层/两层" state for the Mind Map tab
 let mindMapInterval = null; // Polling handle for current-chapter highlighting
 let structureTitleMode = "auto"; // "auto" | "yes" | "no" - sidebar preference
+let currentChatMessages = [];
+let isChatLoading = false;
+let chatGateDismissed = false;
+let chatGateError = "";
+let chatRequestError = "";
+let chatRequestGeneration = 0;
 
 // --- Translation state ---
 // The public transcript control intentionally supports only the original
@@ -473,6 +479,29 @@ function setupEventListeners() {
     setNotesFilter(true);
     loadNotes(null); // Load all notes
   });
+
+  document
+    .getElementById("chatForm")
+    ?.addEventListener("submit", sendChatMessage);
+  document.getElementById("chatInput")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      document.getElementById("chatForm")?.requestSubmit();
+    }
+  });
+  document.getElementById("chatInput")?.addEventListener("input", () => {
+    chatRequestError = "";
+    updateChatAvailability();
+  });
+  document
+    .getElementById("clearChatBtn")
+    ?.addEventListener("click", clearChatHistory);
+  document
+    .getElementById("chatGenerateAnalysisBtn")
+    ?.addEventListener("click", generateAnalysisForChat);
+  document
+    .getElementById("chatDismissGateBtn")
+    ?.addEventListener("click", dismissChatAnalysisGate);
 }
 
 function setNotesFilter(showAll) {
@@ -706,6 +735,8 @@ async function startDigest(videoId, videoUrl, bvid, p) {
   // Check if we already have this video loaded in memory
   if (videoId === currentVideoId && currentAnalysis) {
     showState("results");
+    void loadChatForVideo(videoId);
+    updateChatAvailability();
     return;
   }
 
@@ -720,12 +751,22 @@ async function startDigest(videoId, videoUrl, bvid, p) {
   // Every video change invalidates observer work, in-flight translations,
   // and in-flight analysis responses from the previous video.
   if (previousVideoId !== videoId) {
+    currentAnalysis = null;
     translationGeneration += 1;
     analysisGeneration += 1;
     asrUiGeneration += 1;
+    chatRequestGeneration += 1;
+    isChatLoading = false;
+    currentChatMessages = [];
+    chatGateDismissed = false;
+    chatGateError = "";
+    chatRequestError = "";
     activeAsrJobId = null;
     if (transcriptScrollObserver) transcriptScrollObserver.disconnect();
     transcriptScrollObserver = null;
+    document.getElementById("chatInput").value = "";
+    renderChatMessages();
+    updateChatAvailability();
   }
 
   // Load this video's structure-title mode before any mind-map render, so the
@@ -789,6 +830,7 @@ async function startDigest(videoId, videoUrl, bvid, p) {
 
     // Load notes for this video
     loadNotes(videoId);
+    await loadChatForVideo(videoId);
 
     // Setup explain feature
     setupExplainFeature();
@@ -868,6 +910,7 @@ async function startDigest(videoId, videoUrl, bvid, p) {
 
   // Load notes for this video
   loadNotes(videoId);
+  await loadChatForVideo(videoId);
 
   // Setup explain feature for text selection
   setupExplainFeature();
@@ -1169,7 +1212,7 @@ async function regenerateDigest() {
   if (!currentVideoId) return;
 
   const confirmed = window.confirm(
-    "重新生成将清除当前视频的缓存（字幕、译文和 AI 概览），重新获取字幕并重新生成。这会消耗 API 额度，确定继续吗？",
+    "重新生成将清除当前视频的字幕、译文和 AI 概览缓存，并重新获取和生成；对话记录会保留。这会消耗 API 额度，确定继续吗？",
   );
   if (!confirmed) return;
 
@@ -1882,6 +1925,10 @@ function switchTab(tabName) {
     stopMindMapTracking();
   }
 
+  if (tabName === "chat") {
+    void handleChatTabOpened();
+  }
+
   // Lazy-load LLM analysis when user switches to Overview or Mind Map tab
   if (
     (tabName === "overview" || tabName === "mindmap") &&
@@ -1903,6 +1950,7 @@ async function triggerAnalysis() {
   analysisGeneration += 1;
   const generation = analysisGeneration;
   isAnalysisLoading = true;
+  updateChatAvailability();
 
   // Show loading indicators in the Overview and Mind Map tabs
   const chapterList = document.getElementById("chapterList");
@@ -1940,15 +1988,19 @@ async function triggerAnalysis() {
         chapterList.innerHTML = `<li class="chapter-item" style="color: var(--accent); border: none;">${failureMessage}</li>`;
       if (mindmapList)
         mindmapList.innerHTML = `<li class="mindmap-empty" style="color: var(--accent);">${failureMessage}</li>`;
+      chatGateError = `生成失败：${analysisResult.error || "未知错误"}`;
       isAnalysisLoading = false;
+      updateChatAvailability();
       return;
     }
 
     currentAnalysis = analysisResult.analysis;
+    chatGateError = "";
     renderAnalysisResults(currentAnalysis);
     renderMindMap(currentAnalysis);
     highlightMomentsOnPage(currentAnalysis.keyMoments);
     if (activeTabName() === "mindmap") startMindMapTracking();
+    updateChatAvailability();
 
     // Save to cache now that we have analysis
     await saveToCache(currentVideoId);
@@ -1960,9 +2012,11 @@ async function triggerAnalysis() {
       chapterList.innerHTML = `<li class="chapter-item" style="color: var(--accent); border: none;">${errorMessage}</li>`;
     if (mindmapList)
       mindmapList.innerHTML = `<li class="mindmap-empty" style="color: var(--accent);">${errorMessage}</li>`;
+    chatGateError = `生成失败：${error.message}`;
   }
 
   isAnalysisLoading = false;
+  updateChatAvailability();
 }
 
 // ============================================================
@@ -2038,6 +2092,331 @@ async function highlightMomentsOnPage(moments) {
     });
   } catch (error) {
     console.error("Highlight error:", error);
+  }
+}
+
+// ============================================================
+// VIDEO CHAT
+// ============================================================
+
+function chatStorageKey(videoId) {
+  return `chat_${videoId}`;
+}
+
+function normalizeUiChatUsage(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const readCount = (value) => {
+    const count = Number(value);
+    return Number.isFinite(count) && count >= 0 ? Math.floor(count) : 0;
+  };
+  return {
+    promptTokens: readCount(usage.promptTokens ?? usage.prompt_tokens),
+    completionTokens: readCount(
+      usage.completionTokens ?? usage.completion_tokens,
+    ),
+    totalTokens: readCount(usage.totalTokens ?? usage.total_tokens),
+    promptCacheHitTokens: readCount(
+      usage.promptCacheHitTokens ?? usage.prompt_cache_hit_tokens,
+    ),
+    promptCacheMissTokens: readCount(
+      usage.promptCacheMissTokens ?? usage.prompt_cache_miss_tokens,
+    ),
+  };
+}
+
+function normalizeUiChatMessages(messages) {
+  return (Array.isArray(messages) ? messages : [])
+    .map((message) => {
+      const role =
+        message?.role === "user" || message?.role === "assistant"
+          ? message.role
+          : "";
+      const content =
+        typeof message?.content === "string" ? message.content.trim() : "";
+      if (!role || !content) return null;
+      return {
+        id:
+          typeof message?.id === "string"
+            ? message.id
+            : `${role}_${Date.now()}_${Math.random()}`,
+        role,
+        content: content.slice(0, 20_000),
+        createdAt: Number(message?.createdAt) || 0,
+        ...(role === "assistant"
+          ? { usage: normalizeUiChatUsage(message?.usage) }
+          : {}),
+      };
+    })
+    .filter(Boolean)
+    .slice(-100);
+}
+
+function hasCompletedChatAnalysis() {
+  return (
+    Array.isArray(currentAnalysis?.chapters) &&
+    currentAnalysis.chapters.length > 0
+  );
+}
+
+function formatChatUsage(usage) {
+  if (!usage) return "";
+  const hit = Number(usage.promptCacheHitTokens) || 0;
+  const miss = Number(usage.promptCacheMissTokens) || 0;
+  if (!hit && !miss) return "";
+  const format = (value) => value.toLocaleString("zh-CN");
+  return `输入缓存：命中 ${format(hit)} · 未命中 ${format(miss)} tokens`;
+}
+
+function renderChatMessages() {
+  const list = document.getElementById("chatMessages");
+  if (!list) return;
+  list.replaceChildren();
+
+  if (currentChatMessages.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "chat-empty";
+    empty.textContent = hasCompletedChatAnalysis()
+      ? "还没有对话。可以询问视频中的观点、例子、术语或某个时间点发生了什么。"
+      : "结构总结完成后，就可以围绕视频内容提问。已有对话记录会继续保留。";
+    list.appendChild(empty);
+    return;
+  }
+
+  currentChatMessages.forEach((message) => {
+    const row = document.createElement("div");
+    row.className = `chat-message chat-message--${message.role}`;
+
+    const role = document.createElement("div");
+    role.className = "chat-message-role";
+    role.textContent = message.role === "user" ? "你" : "视频助手";
+
+    const content = document.createElement("div");
+    content.className = "chat-message-content";
+    content.textContent = message.content;
+
+    row.append(role, content);
+    if (message.role === "assistant") {
+      const usageText = formatChatUsage(message.usage);
+      if (usageText) {
+        const usage = document.createElement("div");
+        usage.className = "chat-message-usage";
+        usage.textContent = usageText;
+        row.appendChild(usage);
+      }
+    }
+    list.appendChild(row);
+  });
+
+  list.scrollTop = list.scrollHeight;
+}
+
+async function loadChatForVideo(videoId) {
+  if (!videoId) {
+    currentChatMessages = [];
+    renderChatMessages();
+    updateChatAvailability();
+    return;
+  }
+
+  const generation = chatRequestGeneration;
+  try {
+    const stored = await chrome.storage.local.get(chatStorageKey(videoId));
+    if (
+      generation !== chatRequestGeneration ||
+      currentVideoId !== videoId
+    ) {
+      return;
+    }
+    const record = stored[chatStorageKey(videoId)];
+    currentChatMessages = normalizeUiChatMessages(record?.messages);
+    renderChatMessages();
+    updateChatAvailability();
+  } catch (error) {
+    if (
+      generation !== chatRequestGeneration ||
+      currentVideoId !== videoId
+    ) {
+      return;
+    }
+    console.error("[Bilibili Digest Panel] Load chat error:", error);
+    currentChatMessages = [];
+    renderChatMessages();
+    updateChatAvailability();
+  }
+}
+
+function updateChatAvailability() {
+  const input = document.getElementById("chatInput");
+  const sendButton = document.getElementById("chatSendBtn");
+  const clearButton = document.getElementById("clearChatBtn");
+  const gate = document.getElementById("chatGate");
+  const gateText = document.getElementById("chatGateText");
+  const generateButton = document.getElementById("chatGenerateAnalysisBtn");
+  const dismissButton = document.getElementById("chatDismissGateBtn");
+  const status = document.getElementById("chatStatus");
+  if (!input || !sendButton || !gate || !gateText || !status) return;
+
+  const analysisReady = hasCompletedChatAnalysis();
+  const hasVideo = Boolean(currentVideoId);
+  const canType =
+    hasVideo && analysisReady && !isChatLoading && !isAnalysisLoading;
+
+  input.disabled = !canType;
+  sendButton.disabled = !canType || !input.value.trim();
+  if (clearButton) {
+    clearButton.disabled = isChatLoading || currentChatMessages.length === 0;
+  }
+
+  gate.style.display = "none";
+  gate.classList.toggle("chat-gate--loading", isAnalysisLoading);
+  if (generateButton) generateButton.style.display = "inline-block";
+  if (dismissButton) dismissButton.style.display = "inline-block";
+
+  if (!hasVideo) {
+    input.placeholder = "请先打开一个 B 站视频…";
+    status.textContent = "没有可对话的视频。";
+  } else if (analysisReady) {
+    input.placeholder = "询问视频中的内容…";
+    status.textContent = isChatLoading
+      ? "正在结合字幕和结构总结回答…"
+      : chatRequestError || "Enter 发送，Shift + Enter 换行";
+  } else if (isAnalysisLoading) {
+    gate.style.display = "block";
+    gateText.textContent = "正在生成结构总结，完成后即可开始对话…";
+    if (generateButton) generateButton.style.display = "none";
+    if (dismissButton) dismissButton.style.display = "none";
+    input.placeholder = "正在生成结构总结…";
+    status.textContent = "请稍候，不会自动提交问题。";
+  } else {
+    gate.style.display = "block";
+    gateText.textContent = chatGateDismissed
+      ? chatGateError || "结构总结尚未完成。生成后即可开始对话。"
+      : `此视频还没有结构总结。是否先生成后再提问？${chatGateError ? ` ${chatGateError}` : ""}`;
+    if (dismissButton) {
+      dismissButton.style.display = chatGateDismissed ? "none" : "inline-block";
+    }
+    input.placeholder = "请先生成结构总结…";
+    status.textContent = chatGateError || "生成结构总结后即可提问。";
+  }
+
+  status.classList.toggle(
+    "chat-status--error",
+    Boolean(chatRequestError || chatGateError),
+  );
+
+  if (!analysisReady) renderChatMessages();
+}
+
+async function handleChatTabOpened() {
+  chatGateDismissed = false;
+  chatGateError = "";
+  updateChatAvailability();
+  if (currentVideoId) {
+    await loadChatForVideo(currentVideoId);
+  }
+}
+
+function dismissChatAnalysisGate() {
+  if (isAnalysisLoading) return;
+  chatGateDismissed = true;
+  updateChatAvailability();
+}
+
+async function generateAnalysisForChat() {
+  if (isAnalysisLoading || hasCompletedChatAnalysis()) return;
+  chatGateDismissed = false;
+  chatGateError = "";
+  updateChatAvailability();
+  await triggerAnalysis();
+}
+
+async function sendChatMessage(event) {
+  event?.preventDefault();
+  const input = document.getElementById("chatInput");
+  const question = input?.value.trim() || "";
+  const videoId = currentVideoId;
+  if (
+    !videoId ||
+    !question ||
+    isChatLoading ||
+    !hasCompletedChatAnalysis()
+  ) {
+    updateChatAvailability();
+    return;
+  }
+
+  const generation = chatRequestGeneration;
+  isChatLoading = true;
+  chatRequestError = "";
+  currentChatMessages = [
+    ...currentChatMessages,
+    {
+      id: `pending_${Date.now()}`,
+      role: "user",
+      content: question,
+      createdAt: Date.now(),
+    },
+  ];
+  input.value = "";
+  renderChatMessages();
+  updateChatAvailability();
+
+  try {
+    const result = await chrome.runtime.sendMessage({
+      action: "chatWithVideo",
+      videoId,
+      question,
+    });
+    if (
+      generation !== chatRequestGeneration ||
+      currentVideoId !== videoId
+    ) {
+      return;
+    }
+    if (!result?.success) {
+      chatRequestError = result?.error || "对话请求失败，请重试。";
+    }
+    await loadChatForVideo(videoId);
+  } catch (error) {
+    if (
+      generation !== chatRequestGeneration ||
+      currentVideoId !== videoId
+    ) {
+      return;
+    }
+    chatRequestError = `对话请求失败：${error.message}`;
+    await loadChatForVideo(videoId);
+  } finally {
+    if (
+      generation === chatRequestGeneration &&
+      currentVideoId === videoId
+    ) {
+      isChatLoading = false;
+      updateChatAvailability();
+      if (!input.disabled) input.focus();
+    }
+  }
+}
+
+async function clearChatHistory() {
+  if (!currentVideoId || isChatLoading) return;
+  const confirmed = window.confirm(
+    "清除当前视频的对话记录？字幕、结构总结、翻译和笔记不会受到影响。",
+  );
+  if (!confirmed) return;
+
+  try {
+    chatRequestGeneration += 1;
+    await chrome.storage.local.remove(chatStorageKey(currentVideoId));
+    currentChatMessages = [];
+    chatRequestError = "";
+    chatGateError = "";
+    document.getElementById("chatInput").value = "";
+    renderChatMessages();
+    updateChatAvailability();
+  } catch (error) {
+    chatRequestError = `清除对话失败：${error.message}`;
+    updateChatAvailability();
   }
 }
 
@@ -2343,7 +2722,10 @@ async function evictOldCacheEntries(maxEntries) {
     );
     const THIRTY_DAYS = 30 * 24 * 60 * 60 * 1000;
     const cacheKeys = Object.keys(allData).filter(
-      (key) => key.startsWith("digest_") || key.startsWith("asr_"),
+      (key) =>
+        key.startsWith("digest_") ||
+        key.startsWith("asr_") ||
+        key.startsWith("chat_"),
     );
     const expired = cacheKeys.filter((key) => {
       const timestamp =
@@ -2351,8 +2733,19 @@ async function evictOldCacheEntries(maxEntries) {
       return Date.now() - timestamp > THIRTY_DAYS;
     });
     if (expired.length) {
-      await chrome.storage.local.remove(expired);
       const expiredSet = new Set(expired);
+      expired
+        .filter((key) => key.startsWith("digest_"))
+        .forEach((digestKey) => {
+          const videoId = digestKey.replace(/^digest_/, "");
+          for (const companionKey of [
+            `asr_${videoId}`,
+            `chat_${videoId}`,
+          ]) {
+            if (allData[companionKey]) expiredSet.add(companionKey);
+          }
+        });
+      await chrome.storage.local.remove([...expiredSet]);
       digestKeys = digestKeys.filter((key) => !expiredSet.has(key));
     }
 
@@ -2367,9 +2760,12 @@ async function evictOldCacheEntries(maxEntries) {
       .slice(0, sorted.length - maxEntries)
       .map((e) => e.key);
     if (toRemove.length > 0) {
-      const companionKeys = toRemove
-        .map((digestKey) => digestKey.replace(/^digest_/, "asr_"))
-        .filter((key) => allData[key]);
+      const companionKeys = toRemove.flatMap((digestKey) => {
+        const videoId = digestKey.replace(/^digest_/, "");
+        return [`asr_${videoId}`, `chat_${videoId}`].filter(
+          (key) => allData[key],
+        );
+      });
       const keysToRemove = [...new Set([...toRemove, ...companionKeys])];
       await chrome.storage.local.remove(keysToRemove);
       debugLog(
@@ -2397,7 +2793,11 @@ async function loadFromCache(videoId) {
     // Cache expires after 30 days
     const THIRTY_DAYS = 30 * 24 * 60 * 60 * 1000;
     if (Date.now() - cached.timestamp > THIRTY_DAYS) {
-      await chrome.storage.local.remove(`digest_${videoId}`);
+      await chrome.storage.local.remove([
+        `digest_${videoId}`,
+        `asr_${videoId}`,
+        chatStorageKey(videoId),
+      ]);
       return null;
     }
 
