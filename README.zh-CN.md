@@ -5,7 +5,9 @@
 把每个 B 站视频变成一份可以深入学习的资料。Bilibili Digest 在 Chrome 侧边栏里整合了字幕、双语翻译、AI 概览、讲解和时间戳笔记，让你在学习思路和语言时不会迷失位置。
 
 - 把字幕变成可读、可搜索的学习资源。
+- 把内置字幕或语音识别字幕导出为带时间戳的 SRT 文件。
 - 用原文字幕、英文译文或中英对照来学习语言。
+- 英文语音识别字幕提供明确的“英文 / 中文 / 双语”显示选项。
 - 用 AI 概览、章节、关键引用和选中文本讲解来加深理解。
 - “概览”展示每个章节的描述性标题与摘要；“结构”在章节有清晰递进关系时用短句标题同时呈现每章内容与递进逻辑，并列或递进较弱的章节则与概览标题保持一致。侧边栏提供按视频记忆的“自动/是/否”选项，控制是否自定义结构标题。
 - 用可折叠的结构树（章节 → 关键观点 → 可选细节）快速梳理视频逻辑。
@@ -19,7 +21,17 @@ Bilibili Digest 是一个本地安装、自带密钥的开源项目。它不在 
 
 ## 字幕从哪来
 
-Bilibili Digest 通过 B 站官方字幕接口读取字幕。只有带有 UP 主上传字幕或 AI 字幕的视频才能生成摘要；没有任何字幕轨道的视频会明确提示"该视频没有官方字幕"。扩展不会对音频做语音转写，因此也不需要付费的语音转文字服务。
+Bilibili Digest 会先读取 B 站官方字幕接口中的 UP 主字幕或 AI 字幕。如果视频没有可用字幕，侧边栏会询问是否进行语音识别。确认后，扩展会在本地读取并解码视频音频，把音频切成 30 秒 WAV 分片，再逐片调用 DeepSeek ASR。识别结果会转换成与内置字幕相同的时间戳格式，因此字幕跳转、翻译、概览、结构视图和笔记功能都可以继续使用。
+
+每完成一个分片，扩展就会把进度保存在 Chrome 本地存储中。关闭侧边栏不会丢失已完成分片；失败或取消后重试会从下一个未完成分片继续，不会为已识别的音频重复付费。你可以在设置中关闭这项功能。
+
+### 语音识别费用
+
+DeepSeek ASR 按音频时长计费，不按聊天 token 计费。当前中文官方标价为 **每音频小时 ¥0.78**，限时价为 **每音频小时 ¥0.39**。因此 30 分钟音频约为 **¥0.39（标价）** 或 **¥0.20（限时价）**。扩展会把音频切成 60 个分片，以 3 个并发请求处理，通常约需 **1–5 分钟**；实际时间取决于网络和 DeepSeek 队列。
+
+识别完成后，字幕仍然是普通文本。之后再生成摘要、翻译或讲解时，会按原来的方式消耗 DeepSeek 聊天 token。30 秒分片和并发批次影响请求数量与处理时间，不会改变按音频总时长计算的 ASR 费用。
+
+扩展会在显示费用前读取 DeepSeek 中文官方定价页，并缓存人民币价格 6 小时。价格页不可用或格式变化时会回退到内置人民币价格，不影响语音识别；最终扣费以 DeepSeek 账单为准。处理长视频前，请查看 DeepSeek 官方的[语音转文字指南](https://api-docs.deepseek.com/zh-cn/guides/asr)和[定价页](https://api-docs.deepseek.com/zh-cn/quick_start/pricing)。
 
 ## 让你的编程 Agent 帮你安装
 
@@ -58,9 +70,9 @@ Bilibili Digest 通过 B 站官方字幕接口读取字幕。只有带有 UP 主
 
 Bilibili Digest 只需要一个密钥：
 
-1. **DeepSeek API 密钥**，用于概览、讲解、翻译和笔记自动润色。
+1. **DeepSeek API 密钥**，用于概览、讲解、翻译、笔记自动润色和可选的语音识别。
 
-字幕直接来自 B 站官方接口，因此不需要任何字幕服务密钥。
+内置字幕直接来自 B 站官方接口；语音识别使用同一个 DeepSeek API 密钥。
 
 ### 获取 DeepSeek API 密钥
 
@@ -71,7 +83,7 @@ Bilibili Digest 只需要一个密钥：
 5. 把它粘贴到 Bilibili Digest 设置里的 **DeepSeek API 密钥**。
 6. 如果 DeepSeek 提示余额不足，请到 DeepSeek Platform 账号中充值后再试。
 
-最新账号与接口信息请参阅[官方 DeepSeek API 文档](https://api-docs.deepseek.com/)。价格与 token 用量见 [DeepSeek 定价](https://api-docs.deepseek.com/quick_start/pricing) 与 [token 用量](https://api-docs.deepseek.com/quick_start/token_usage)；DeepSeek 还发布了 [KV cache](https://api-docs.deepseek.com/guides/kv_cache) 优惠说明。粗略估算：一个 30 分钟视频约 2,935 个英文口语词，约 32,600 个输入 token；按公开价格计算，每次摘要约 $0.002 至 $0.006 USD（未计折扣）。
+最新账号与接口信息请参阅[官方 DeepSeek API 文档](https://api-docs.deepseek.com/)。价格与 token 用量见 [DeepSeek 定价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) 与 [token 用量](https://api-docs.deepseek.com/zh-cn/quick_start/token_usage)；DeepSeek 还发布了 [KV cache](https://api-docs.deepseek.com/guides/kv_cache) 优惠说明。粗略估算：一个 30 分钟视频约 2,935 个英文口语词，约 32,600 个输入 token；仅输入费用约 ¥0.03–¥0.07（未计折扣），输出 token 另计。
 
 从侧边栏打开**设置**。你也可以在 `chrome://extensions` 的卡片上，或右键工具栏图标，打开 Bilibili Digest 的**选项**页面。请只把密钥粘贴到设置页的这个字段里。永远不要把密钥粘贴到 AI 聊天、仓库文件、截图或公开消息中。
 
@@ -87,7 +99,11 @@ Bilibili Digest 只需要一个密钥：
 
 ### 提示"该视频没有官方字幕"
 
-该视频没有 UP 主上传字幕或 AI 字幕。Bilibili Digest 无法从音频生成文字稿。请换一个带字幕的视频（播放器上找 CC 图标）。
+该视频没有 UP 主上传字幕或 AI 字幕。确认后，Bilibili Digest 可以使用 DeepSeek ASR 从音频生成字幕。如果你在设置中关闭了语音识别，请换一个带字幕的视频（播放器上找 CC 图标）。
+
+### 语音识别中断或失败
+
+已完成的音频分片会保存在本地。点击重试即可从下一个未完成分片继续，已经完成的部分会被跳过。请检查 DeepSeek 余额与网络，保持 B 站账号登录；如果 B 站音频流被拒绝，请重新加载扩展并刷新视频页。
 
 ### 提示需要登录
 

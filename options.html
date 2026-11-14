@@ -80,10 +80,22 @@
               >Create a DeepSeek API key</a
             ><span data-i18n="deepseekHelpSuffix">.</span>
           </p>
+          <label class="asr-toggle" for="asrEnabled">
+            <input id="asrEnabled" name="asrEnabled" type="checkbox" checked />
+            <span data-i18n="asrEnabledLabel"
+              >Recognize audio when a video has no subtitles</span
+            >
+          </label>
+          <p class="help" data-i18n="asrEnabledHelp">
+            When you confirm speech recognition, short audio chunks are sent
+            to DeepSeek's ASR API. ASR is billed by audio duration, not by
+            chat tokens.
+          </p>
           <div class="privacy-note" data-i18n="privacyNote">
             When you use AI features, DeepSeek receives the video transcript
-            and relevant video context. Review DeepSeek's terms and pricing
-            before saving.
+            and relevant video context. If you confirm speech recognition,
+            DeepSeek also receives short audio chunks. Review DeepSeek's terms
+            and pricing before saving.
           </div>
         </section>
 

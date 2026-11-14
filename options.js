@@ -18,8 +18,12 @@ const YTD_OPTIONS = (() => {
         "Bilibili Digest uses DeepSeek V4 Flash for overviews, explanations, translation, and note polishing. ",
       deepseekLink: "Create a DeepSeek API key",
       deepseekHelpSuffix: ".",
+      asrEnabledLabel:
+        "Recognize audio when a video has no subtitles",
+      asrEnabledHelp:
+        "When you confirm speech recognition, short audio chunks are sent to DeepSeek's ASR API. ASR is billed by audio duration, not by chat tokens.",
       privacyNote:
-        "When you use AI features, DeepSeek receives the video transcript and relevant video context. Review DeepSeek's terms and pricing before saving.",
+        "When you use AI features, DeepSeek receives the video transcript and relevant video context. If you confirm speech recognition, DeepSeek also receives short audio chunks. Review DeepSeek's terms and pricing before saving.",
       saveSettings: "Save settings",
       localRemix: "Local remix",
       customizationTitle: "Want to use another AI model?",
@@ -81,8 +85,11 @@ const YTD_OPTIONS = (() => {
         "Bilibili Digest 使用 DeepSeek V4 Flash 生成概览、解释内容、翻译字幕和润色笔记。",
       deepseekLink: "创建 DeepSeek API 密钥",
       deepseekHelpSuffix: "。",
+      asrEnabledLabel: "视频没有字幕时，允许进行语音识别",
+      asrEnabledHelp:
+        "确认语音识别后，短音频分片会发送给 DeepSeek ASR。ASR 按音频时长计费，不按聊天 token 计费。",
       privacyNote:
-        "使用 AI 功能时，DeepSeek 会收到视频字幕及相关视频上下文。保存前请查看 DeepSeek 的服务条款和价格。",
+        "使用 AI 功能时，DeepSeek 会收到视频字幕及相关视频上下文。确认语音识别后，DeepSeek 还会收到短音频分片。保存前请查看 DeepSeek 的服务条款和价格。",
       saveSettings: "保存设置",
       localRemix: "本地改造",
       customizationTitle: "想使用其他 AI 模型？",
@@ -336,6 +343,7 @@ const YTD_OPTIONS = (() => {
     );
     const form = doc.getElementById("settingsForm");
     const aiApiKeyInput = doc.getElementById("aiApiKey");
+    const asrEnabledInput = doc.getElementById("asrEnabled");
     const customizationPrompt = doc.getElementById("customizationPrompt");
     const copyCustomizationPromptBtn = doc.getElementById(
       "copyCustomizationPromptBtn",
@@ -407,6 +415,9 @@ const YTD_OPTIONS = (() => {
         const settings = migration.settings;
 
         aiApiKeyInput.value = settings.aiApiKey;
+        if (asrEnabledInput) {
+          asrEnabledInput.checked = settings.asrEnabled !== false;
+        }
         if (migration.migrated) {
           await storage.set({ [settingsApi.STORAGE_KEY]: settings });
           setStatus(saveStatus, "migrationWarning");
@@ -431,6 +442,7 @@ const YTD_OPTIONS = (() => {
 
       const settings = settingsApi.normalize({
         aiApiKey: aiApiKeyInput.value,
+        asrEnabled: !!asrEnabledInput?.checked,
       });
 
       if (!settings.aiApiKey) {
@@ -461,7 +473,9 @@ const YTD_OPTIONS = (() => {
 
     async function clearCachedDigests() {
       const all = await storage.get(null);
-      const keys = Object.keys(all).filter((key) => key.startsWith("digest_"));
+      const keys = Object.keys(all).filter(
+        (key) => key.startsWith("digest_") || key.startsWith("asr_"),
+      );
       if (keys.length) await storage.remove(keys);
       setStatus(dataStatus, "clearedDigests", { count: keys.length });
     }

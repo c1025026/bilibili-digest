@@ -1082,6 +1082,23 @@ body {
   line-height: 1.6;
 }
 
+.loading-cancel-btn {
+  margin-top: 18px;
+  padding: 8px 18px;
+  border: 1px solid var(--border-heavy);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-body);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.loading-cancel-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 /* ============================================================
    ERROR STATE
    ============================================================ */
@@ -1116,6 +1133,7 @@ body {
   color: var(--text-secondary);
   line-height: 1.6;
   max-width: 280px;
+  white-space: pre-line;
 }
 
 .error-btn {
@@ -1132,6 +1150,27 @@ body {
   transition: all 0.18s ease;
   margin-top: 8px;
   box-shadow: 0 4px 14px rgba(200, 103, 79, 0.3);
+}
+
+.error-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 9px;
+}
+
+.error-secondary-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-body);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 5px 12px;
+}
+
+.error-secondary-btn:hover {
+  color: var(--text-secondary);
 }
 
 .error-btn:hover {

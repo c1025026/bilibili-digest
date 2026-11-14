@@ -5,7 +5,9 @@
 Turn every Bilibili video into a resource for deep learning. Bilibili Digest brings transcripts, bilingual translation, AI overviews, explanations, and timestamped notes into one Chrome side panel, so you can study ideas and language without losing your place.
 
 - Turn captions into a readable, searchable learning resource.
+- Export either built-in or speech-recognized captions as a timestamped SRT file.
 - Learn languages with the original transcript, an English translation, or an aligned bilingual view.
+- English speech-recognized transcripts expose explicit **English / Chinese / Bilingual** display modes.
 - Build understanding with an AI overview, chapters, key quotes, and selected-text explanations.
 - The Overview tab shows descriptive chapter titles and summaries; the Structure tab uses short sentences that convey both each chapter's content and its role in the progression, and keeps the overview title when chapters are parallel. A per-video sidebar option (auto/yes/no) controls whether structure titles are customized.
 - Skim a video's logic with a collapsible structure tree (chapters → key points → optional details).
@@ -19,7 +21,17 @@ Bilibili Digest is a bring-your-own-key project installed locally from GitHub. I
 
 ## How subtitles work
 
-Bilibili Digest reads subtitles from Bilibili's official subtitle APIs. Only videos that have uploader-provided or AI-generated subtitles can produce a digest; videos without any subtitle track show a clear "该视频没有官方字幕" message. The extension does not transcribe audio, so no paid speech-to-text service is needed.
+Bilibili Digest first reads uploader-provided or AI-generated subtitles from Bilibili's official subtitle APIs. If a video has no usable subtitle track, the side panel asks whether to run speech recognition. After you confirm, the extension streams the video's audio locally, splits it into 30-second WAV chunks, and sends each chunk to DeepSeek ASR. The returned text is converted to the same timestamped transcript format used by built-in subtitles, so timestamp seeking, translation, overviews, structure views, and notes continue to work.
+
+The extension checkpoints every completed chunk in local Chrome storage. Closing the side panel does not discard finished chunks, and retrying resumes from the next unfinished chunk instead of paying to recognize the same audio again. You can disable this feature in Settings.
+
+### Speech recognition cost
+
+DeepSeek ASR is billed by audio duration, not by chat tokens. DeepSeek's Chinese pricing page currently lists ASR at **¥0.78 per audio hour**, with a limited-time price of **¥0.39 per audio hour**. Thirty minutes therefore costs about **¥0.39 at list price** or **¥0.20 at the limited-time price**. The extension sends 60 chunks with up to three concurrent requests; this commonly takes around **1–5 minutes**, with network speed and DeepSeek queueing determining the actual time.
+
+Generated transcripts are still text. A later overview, translation, or explanation uses DeepSeek chat tokens in the normal way. The 30-second split and concurrent batches affect request count and processing time, not the total ASR duration billed.
+
+Before showing the estimate, the extension reads DeepSeek's official Chinese pricing page and caches the rates for six hours. If that page is unavailable or changes format, it falls back to built-in CNY rates without blocking recognition. The final charge is always the amount billed by DeepSeek. See the official [Speech to Text guide](https://api-docs.deepseek.com/zh-cn/guides/asr) and [pricing page](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) before processing a long video.
 
 ## Install with your coding agent
 
@@ -58,9 +70,9 @@ Because this is an unpacked extension, it does not update automatically. After d
 
 Bilibili Digest needs one key under your own provider account:
 
-1. A **DeepSeek API key** for overviews, explanations, translation, and automatic note polishing.
+1. A **DeepSeek API key** for overviews, explanations, translation, automatic note polishing, and optional speech recognition.
 
-Subtitles come directly from Bilibili's official APIs, so no transcript service key is needed.
+Built-in subtitles come directly from Bilibili's official APIs. Speech recognition uses the same DeepSeek API key.
 
 ### Get a DeepSeek API key
 
@@ -71,7 +83,7 @@ Subtitles come directly from Bilibili's official APIs, so no transcript service 
 5. Paste it into **DeepSeek API key** in Bilibili Digest Settings.
 6. If DeepSeek reports insufficient balance, add credit in your DeepSeek Platform account and try again.
 
-See the [official DeepSeek API documentation](https://api-docs.deepseek.com/) for current account and API details. For pricing and token usage, see [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing) and [token usage](https://api-docs.deepseek.com/quick_start/token_usage); DeepSeek also publishes a guide on its [KV cache](https://api-docs.deepseek.com/guides/kv_cache) discount. As a rough guide, a 30-minute video transcript of about 2,935 spoken English words is roughly 32,600 input tokens; at list prices that is around $0.002 to $0.006 USD per digest before any discounts.
+See the [official DeepSeek API documentation](https://api-docs.deepseek.com/) for current account and API details. For pricing and token usage, see [DeepSeek pricing](https://api-docs.deepseek.com/zh-cn/quick_start/pricing) and [token usage](https://api-docs.deepseek.com/zh-cn/quick_start/token_usage); DeepSeek also publishes a guide on its [KV cache](https://api-docs.deepseek.com/guides/kv_cache) discount. As a rough guide, a 30-minute video transcript of about 2,935 spoken English words is roughly 32,600 input tokens; input alone costs about ¥0.03 to ¥0.07 before discounts, with output tokens billed separately.
 
 Open **Settings** from the side panel. You can also open the Bilibili Digest **Options** page from its card at `chrome://extensions` or by right-clicking its toolbar icon. Paste the key only into this Settings field. Never paste a key into an AI chat, repository file, screenshot, or public message.
 
@@ -87,7 +99,11 @@ The published version supports DeepSeek V4 Flash as its only AI provider. Custom
 
 ### "该视频没有官方字幕"
 
-The video has no uploader-provided or AI-generated subtitle track. Bilibili Digest cannot create a transcript from audio. Try another video that has subtitles (look for the CC icon on the player).
+The video has no uploader-provided or AI-generated subtitle track. After you confirm, Bilibili Digest can use DeepSeek ASR to generate one from the audio. If you disable speech recognition in Settings, use a video with subtitles instead.
+
+### Speech recognition stops or fails
+
+Completed audio chunks are saved locally. Click the retry action to resume; already completed chunks are skipped. Check your DeepSeek balance and connection, keep the Bilibili page logged in, and then reload the unpacked extension and refresh the video page if Bilibili's audio stream is rejected.
 
 ### Transcript needs login
 

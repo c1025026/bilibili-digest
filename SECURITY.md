@@ -25,10 +25,12 @@ There is no guaranteed response time or bug-bounty program. Please allow a reaso
 Examples include:
 
 - API keys or private content included in source, logs, screenshots, or release ZIPs;
-- requests to network origins outside the documented Bilibili and DeepSeek hosts;
+- requests to network origins outside the documented Bilibili, DeepSeek API, and DeepSeek documentation hosts;
 - script or HTML injection through transcript, metadata, service errors, or model output;
 - access to browsing data outside the documented Bilibili video-page scope;
 - unintended transmission of notes, transcripts, or credentials;
+- unintended audio uploads or ASR billing without explicit confirmation;
+- bypasses of ASR chunk checkpoints that cause the same audio to be billed repeatedly;
 - a dependency or release-workflow compromise; and
 - bypasses of local data deletion or DeepSeek configuration controls.
 
@@ -40,6 +42,7 @@ Examples include:
 - Do not reuse keys from production systems.
 - Revoke keys immediately if a device, browser profile, ZIP, log, or screenshot exposes them.
 - Remember that Chrome local extension storage is not an encrypted password vault.
-- Bilibili session cookies are used only for subtitle requests while you are signed in; they are never stored by the extension.
+- Bilibili session cookies are used only for subtitle and audio-stream requests while you are signed in; they are never stored by the extension.
+- The Bilibili audio header rule is scoped to the documented Bilibili audio CDN domains. Review changes to `manifest.json` and `rules.json` before loading an update.
 
 The release tooling uses an explicit file allowlist and scans public files for common credential patterns, but automated checks cannot detect every secret.

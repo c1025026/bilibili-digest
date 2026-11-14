@@ -23,6 +23,7 @@ let currentTranscript = null;
 let currentTranscriptText = null; // Plain text (for display/export)
 let currentTranscriptTimestamped = null; // With timestamps for AI analysis
 let currentTranscriptLanguage = null;
+let currentTranscriptSource = null; // "bilibili" | "deepseek-asr"
 let currentVideoTitle = "";
 let currentChannelName = "";
 let currentVideoDescription = "";
@@ -31,6 +32,11 @@ let isAnalysisLoading = false; // Track if analysis is in progress
 let analysisGeneration = 0; // Invalidates analysis responses superseded by regeneration
 let bilibiliTabId = null; // Store the Bilibili tab ID for reliable messaging
 let errorAction = null;
+let errorSecondaryAction = null;
+let asrEnabled = true;
+let activeAsrJobId = null;
+let asrUiGeneration = 0;
+let asrPricing = null;
 let mindMapAllExpanded = false; // "全部展开/收起" state for the Mind Map tab
 let mindMapThreeLevelsEnabled = false; // "三层/两层" state for the Mind Map tab
 let mindMapInterval = null; // Polling handle for current-chapter highlighting
@@ -249,6 +255,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     return;
   }
 
+  asrEnabled = configStatus.asrEnabled !== false;
   await checkCurrentTab();
 });
 
@@ -265,6 +272,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "transcriptProgress") {
     // Background is telling us the transcript fetch status changed
     updateLoading(message.title, message.subtitle);
+    sendResponse({ success: true });
+  }
+  if (message.action === "asrProgress") {
+    if (message.jobId === currentVideoId && message.state) {
+      updateAsrLoading(message.state);
+    }
+    sendResponse({ success: true });
+  }
+  if (message.action === "asrCompleted") {
+    if (message.videoId === currentVideoId) {
+      activeAsrJobId = null;
+      finishAudioTranscriptionView();
+    }
     sendResponse({ success: true });
   }
   if (message.action === "noteSaved") {
@@ -384,6 +404,14 @@ function setupEventListeners() {
       startDigest(currentVideoId, currentVideoUrl, currentBvid, currentPart);
     }
   });
+  document
+    .getElementById("errorSecondaryBtn")
+    ?.addEventListener("click", () => {
+      if (errorSecondaryAction) errorSecondaryAction();
+    });
+  document
+    .getElementById("cancelAsrBtn")
+    ?.addEventListener("click", cancelAsrFromPanel);
 
   document
     .getElementById("regenerateBtn")
@@ -694,6 +722,8 @@ async function startDigest(videoId, videoUrl, bvid, p) {
   if (previousVideoId !== videoId) {
     translationGeneration += 1;
     analysisGeneration += 1;
+    asrUiGeneration += 1;
+    activeAsrJobId = null;
     if (transcriptScrollObserver) transcriptScrollObserver.disconnect();
     transcriptScrollObserver = null;
   }
@@ -715,6 +745,19 @@ async function startDigest(videoId, videoUrl, bvid, p) {
     currentTranscriptText = cached.transcriptText;
     currentTranscriptTimestamped = cached.transcriptTimestamped;
     currentTranscriptLanguage = cached.transcriptLanguage || null;
+    currentTranscriptSource = cached.transcriptSource || "bilibili";
+    if (!currentVideoTitle && cached.videoTitle) {
+      currentVideoTitle = cached.videoTitle;
+    }
+    if (!currentChannelName && cached.channelName) {
+      currentChannelName = cached.channelName;
+    }
+    if (!currentVideoDescription && cached.videoDescription) {
+      currentVideoDescription = cached.videoDescription;
+    }
+    if (!currentVideoDuration && cached.videoDuration) {
+      currentVideoDuration = cached.videoDuration;
+    }
     isAnalysisLoading = false;
 
     // Restore semantic-segment translations from persistent storage.
@@ -758,6 +801,7 @@ async function startDigest(videoId, videoUrl, bvid, p) {
   currentTranscriptText = null;
   currentTranscriptTimestamped = null;
   currentTranscriptLanguage = null;
+  currentTranscriptSource = null;
   isAnalysisLoading = false;
 
   if (currentVideoTitle || currentChannelName) {
@@ -779,10 +823,14 @@ async function startDigest(videoId, videoUrl, bvid, p) {
   if (currentVideoId !== videoId) return; // A newer video claimed the panel.
 
   if (!transcriptResult.success) {
-    showError(
-      "无法获取字幕",
-      transcriptResult.message || transcriptResult.error,
-    );
+    if (
+      transcriptResult.error === "NO_TRANSCRIPT" ||
+      transcriptResult.error === "EMPTY_TRANSCRIPT"
+    ) {
+      await handleMissingTranscript(videoId, bvid, p);
+      return;
+    }
+    showError("无法获取字幕", transcriptResult.message || transcriptResult.error);
     return;
   }
 
@@ -790,6 +838,7 @@ async function startDigest(videoId, videoUrl, bvid, p) {
   currentTranscriptText = transcriptResult.transcriptText;
   currentTranscriptTimestamped = transcriptResult.transcriptTextTimestamped;
   currentTranscriptLanguage = transcriptResult.language || null;
+  currentTranscriptSource = "bilibili";
 
   // Fall back to metadata returned with the transcript when the earlier
   // getVideoInfo round-trip failed (e.g. transient network issue).
@@ -834,6 +883,284 @@ async function startDigest(videoId, videoUrl, bvid, p) {
   // This saves tokens when user just wants to see the transcript
 }
 
+function formatAsrDuration(seconds) {
+  const value = Math.max(0, Math.floor(Number(seconds) || 0));
+  const hours = Math.floor(value / 3600);
+  const minutes = Math.floor((value % 3600) / 60);
+  const remainingSeconds = value % 60;
+  if (hours) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${String(
+      remainingSeconds,
+    ).padStart(2, "0")}`;
+  }
+  return `${minutes}:${String(remainingSeconds).padStart(2, "0")}`;
+}
+
+async function getAudioTranscriptionState(videoId) {
+  const key = `asr_${videoId}`;
+  const stored = await chrome.storage.local.get(key);
+  return stored[key] || null;
+}
+
+function showAsrPrompt(previousState = null, note = "") {
+  showState("error");
+  document.getElementById("errorTitle").textContent = previousState?.error
+    ? "语音识别上次中断"
+    : "这个视频没有内置字幕";
+
+  if (!asrEnabled) {
+    document.getElementById("errorMessage").textContent =
+      "语音识别字幕已在设置中关闭。你仍可打开设置启用它，或换一个带字幕的视频。";
+    document.getElementById("errorBtn").textContent = "打开设置";
+    errorAction = () => chrome.runtime.sendMessage({ action: "openOptions" });
+    errorSecondaryAction = () => showState("welcome");
+    const secondary = document.getElementById("errorSecondaryBtn");
+    secondary.textContent = "取消";
+    secondary.style.display = "inline-block";
+    return;
+  }
+
+  const estimate = YTD_ASR.estimate(currentVideoDuration, asrPricing);
+  const durationLine = estimate.durationSeconds
+    ? `约 ${formatAsrDuration(estimate.durationSeconds)} · ${estimate.requestCount} 个分片 · 预估 ¥${estimate.listCostCny.toFixed(2)}（限时 ¥${estimate.limitedCostCny.toFixed(2)}）`
+    : `按 ${YTD_ASR.CHUNK_SECONDS} 秒自动分片，费用按音频时长计算。`;
+  const priorLine = previousState?.completedCount
+    ? `已有 ${previousState.completedCount} 个分片，将从断点继续。`
+    : "";
+  const errorLine = previousState?.error
+    ? `上次错误：${String(previousState.error).slice(0, 160)}`
+    : note;
+  const requestWaves = Math.ceil(
+    estimate.requestCount / YTD_ASR.MAX_CONCURRENT_REQUESTS,
+  );
+  const minimumMinutes = Math.max(1, Math.round((requestWaves * 3) / 60));
+  const maximumMinutes = Math.max(
+    minimumMinutes + 1,
+    Math.ceil((requestWaves * 15) / 60),
+  );
+  const durationHint = estimate.durationSeconds
+    ? `粗略耗时 ${minimumMinutes}–${maximumMinutes} 分钟，受网络和 API 队列影响。`
+    : "";
+
+  document.getElementById("errorMessage").textContent = [
+    "可用 DeepSeek 识别音频并生成带时间戳的字幕。",
+    durationLine,
+    `ASR 按音频时长计费，摘要另计 token。${durationHint}`,
+    priorLine,
+    errorLine,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  document.getElementById("errorBtn").textContent = previousState?.completedCount
+    ? "继续语音识别"
+    : "开始语音识别";
+  errorAction = () =>
+    runAudioTranscription(Boolean(previousState?.completedCount));
+  errorSecondaryAction = () => showState("welcome");
+  const secondary = document.getElementById("errorSecondaryBtn");
+  secondary.textContent = "不用了";
+  secondary.style.display = "inline-block";
+}
+
+async function handleMissingTranscript(videoId, bvid, p) {
+  if (!currentVideoDuration) {
+    try {
+      const info = await chrome.runtime.sendMessage({
+        action: "getVideoInfo",
+        bvid,
+        p,
+      });
+      if (info?.success) {
+        currentVideoDuration = info.duration || currentVideoDuration;
+        currentVideoTitle = info.title || currentVideoTitle;
+        currentChannelName = info.channelName || currentChannelName;
+        currentVideoDescription =
+          info.description || currentVideoDescription;
+      }
+    } catch (_error) {
+      // The background ASR start path will retry the metadata request.
+    }
+  }
+  if (currentVideoId !== videoId) return;
+
+  const previous = await getAudioTranscriptionState(videoId);
+  if (currentVideoId !== videoId) return;
+  if (previous?.transcriptReady || previous?.status === "completed") {
+    const cached = await loadFromCache(videoId);
+    if (cached?.transcript?.length) {
+      await startDigest(videoId, currentVideoUrl, bvid, p);
+      return;
+    }
+    await chrome.storage.local.remove(`asr_${videoId}`);
+  }
+
+  if (previous?.status === "running") {
+    await runAudioTranscription(true);
+    return;
+  }
+  updateLoading("正在检查语音识别价格", "正在读取 DeepSeek 官方价格…");
+  try {
+    asrPricing = await chrome.runtime.sendMessage({
+      action: "getAsrPricing",
+    });
+  } catch (_error) {
+    asrPricing = null;
+  }
+  if (currentVideoId !== videoId) return;
+  showAsrPrompt(previous);
+}
+
+function updateAsrLoading(state) {
+  const completed = Number(state?.completedCount) || 0;
+  const total = Math.max(completed, Number(state?.totalChunks) || 0);
+  let message = state?.detail || "正在准备视频音频…";
+  if (state?.stage === "metadata") {
+    message = "正在读取视频信息…";
+  } else if (state?.stage === "audio-source") {
+    message = "正在获取视频音频…";
+  } else if (state?.stage === "starting") {
+    message = "正在启动音频处理器…";
+  } else if (state?.stage === "downloading") {
+    message = "正在下载并拆分视频音频…";
+  } else if (state?.stage === "recognizing") {
+    message = `已完成 ${completed}${total ? ` / ${total}` : ""} 个音频分片`;
+  } else if (state?.stage === "finalizing") {
+    message = "正在整理时间戳并保存字幕…";
+  }
+  updateLoading("正在语音识别字幕", message);
+}
+
+function delay(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function withPanelTimeout(promise, timeoutMs, message) {
+  return new Promise((resolve, reject) => {
+    const timeoutId = setTimeout(() => reject(new Error(message)), timeoutMs);
+    Promise.resolve(promise).then(
+      (value) => {
+        clearTimeout(timeoutId);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timeoutId);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function runAudioTranscription(resume) {
+  if (!currentVideoId || !currentBvid) return;
+  const videoId = currentVideoId;
+  const bvid = currentBvid;
+  const p = currentPart;
+  const generation = ++asrUiGeneration;
+  activeAsrJobId = videoId;
+  showState("loading");
+  updateLoading(
+    "正在语音识别字幕",
+    resume ? "正在恢复已保存的识别进度…" : "正在准备视频音频…",
+  );
+
+  let startResult;
+  try {
+    startResult = await withPanelTimeout(
+      chrome.runtime.sendMessage({
+        action: "startAudioTranscription",
+        bvid,
+        p,
+      }),
+      55_000,
+      "准备音频超过 55 秒，任务已中止。请刷新 B 站页面和扩展后重试。",
+    );
+  } catch (error) {
+    startResult = {
+      success: false,
+      error: "ASR_START_TIMEOUT",
+      message: error.message || String(error),
+    };
+    chrome.runtime
+      .sendMessage({ action: "cancelAudioTranscription", bvid, p })
+      .catch(() => {});
+  }
+  if (generation !== asrUiGeneration || currentVideoId !== videoId) return;
+
+  if (!startResult?.success) {
+    activeAsrJobId = null;
+    const previous = await getAudioTranscriptionState(videoId);
+    const failureState = previous ||
+      startResult?.state || {
+        error: startResult?.message || startResult?.error,
+      };
+    if (!failureState.error) {
+      failureState.error =
+        startResult?.message || startResult?.error || "语音识别启动失败。";
+    }
+    showAsrPrompt(failureState);
+    return;
+  }
+  if (startResult.status === "completed") {
+    await finishAudioTranscriptionView(videoId);
+    return;
+  }
+
+  activeAsrJobId = startResult.jobId || videoId;
+  await waitForAudioTranscription(videoId, generation);
+}
+
+async function waitForAudioTranscription(videoId, generation) {
+  while (generation === asrUiGeneration && currentVideoId === videoId) {
+    const state = await getAudioTranscriptionState(videoId);
+    if (!state) {
+      await delay(1200);
+      continue;
+    }
+    if (state.status === "completed" && state.transcriptReady) {
+      await finishAudioTranscriptionView(videoId);
+      return;
+    }
+    if (state.status === "error") {
+      activeAsrJobId = null;
+      showAsrPrompt(state);
+      return;
+    }
+    if (state.status === "cancelled") {
+      activeAsrJobId = null;
+      showAsrPrompt(state, "语音识别已取消。");
+      return;
+    }
+    updateAsrLoading(state);
+    await delay(1500);
+  }
+}
+
+async function finishAudioTranscriptionView(videoId = currentVideoId) {
+  if (!videoId || currentVideoId !== videoId) return;
+  activeAsrJobId = null;
+  showState("loading");
+  updateLoading("正在加载识别字幕", "正在恢复字幕、时间戳与翻译状态…");
+  await startDigest(videoId, currentVideoUrl, currentBvid, currentPart);
+}
+
+async function cancelAsrFromPanel() {
+  if (!currentVideoId) return;
+  const videoId = currentVideoId;
+  const bvid = currentBvid;
+  const p = currentPart;
+  asrUiGeneration += 1;
+  activeAsrJobId = null;
+  updateLoading("正在取消语音识别", "已识别的分片会保留，之后可以继续。");
+  await chrome.runtime.sendMessage({
+    action: "cancelAudioTranscription",
+    bvid,
+    p,
+  });
+  if (currentVideoId !== videoId) return;
+  const state = await getAudioTranscriptionState(videoId);
+  showAsrPrompt(state, "语音识别已取消。已完成的音频分片不会重复收费。");
+}
+
 /**
  * Clears the current video's cached digest and re-runs the full pipeline:
  * transcript fetch, translations, and (if an AI tab is active) analysis.
@@ -864,7 +1191,10 @@ async function regenerateDigest() {
     }
 
     // Clear the persistent per-video cache so startDigest fetches fresh.
-    await chrome.storage.local.remove(`digest_${currentVideoId}`);
+    await chrome.storage.local.remove([
+      `digest_${currentVideoId}`,
+      `asr_${currentVideoId}`,
+    ]);
 
     // Reset in-memory digest state (startDigest early-returns when analysis exists).
     currentAnalysis = null;
@@ -872,6 +1202,7 @@ async function regenerateDigest() {
     currentTranscriptText = null;
     currentTranscriptTimestamped = null;
     currentTranscriptLanguage = null;
+    currentTranscriptSource = null;
 
     await startDigest(currentVideoId, currentVideoUrl, currentBvid, currentPart);
 
@@ -1371,20 +1702,26 @@ function seekFromTranscriptEntryClick(event, seconds) {
 
 function renderTranscript() {
   if (!currentTranscript) return;
+  applyTranscriptModeLabels();
 
   const transcriptList = document.getElementById("transcriptList");
   transcriptList.innerHTML = "";
 
-  // Show a small badge indicating the transcript came from the video's
-  // existing subtitles. (We no longer AI-transcribe audio, so subtitles
-  // are the only source.)
+  // Internal Bilibili subtitle entries and DeepSeek ASR entries share the
+  // same transcript shape, so every downstream feature works unchanged.
   const existingBadge = document.getElementById("transcriptSourceBadge");
   if (existingBadge) existingBadge.remove();
 
   const badge = document.createElement("div");
   badge.id = "transcriptSourceBadge";
   badge.className = "transcript-source-badge";
-  badge.innerHTML = `<span class="source-dot source-dot--subs"></span> 来自视频字幕 · ${escapeHtml(getOriginalTranscriptLabel())}`;
+  const isAsr = currentTranscriptSource === "deepseek-asr";
+  const sourceLanguageLabel = getLanguageDisplayName(
+    currentTranscriptLanguage,
+  );
+  badge.innerHTML = isAsr
+    ? `<span class="source-dot source-dot--ai"></span> DeepSeek 语音识别 · ${escapeHtml(sourceLanguageLabel)}`
+    : `<span class="source-dot source-dot--subs"></span> 来自视频字幕 · ${escapeHtml(sourceLanguageLabel)}`;
   transcriptList.parentElement.insertBefore(badge, transcriptList);
 
   // Group entries using smart sentence-boundary + time-guardrail logic
@@ -1419,27 +1756,39 @@ function copyTranscript() {
 }
 
 function exportTranscript() {
-  const transcriptContent = currentTranscriptText || "";
-  const videoUrl = YTD_SETTINGS.canonicalBilibiliUrl(currentBvid, currentPart);
+  if (!Array.isArray(currentTranscript) || !currentTranscript.length) return;
+  const formatSrtTime = (seconds) => {
+    const totalMilliseconds = Math.max(
+      0,
+      Math.round((Number(seconds) || 0) * 1000),
+    );
+    const hours = Math.floor(totalMilliseconds / 3_600_000);
+    const minutes = Math.floor((totalMilliseconds % 3_600_000) / 60_000);
+    const secs = Math.floor((totalMilliseconds % 60_000) / 1000);
+    const millis = totalMilliseconds % 1000;
+    return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(
+      2,
+      "0",
+    )}:${String(secs).padStart(2, "0")},${String(millis).padStart(3, "0")}`;
+  };
 
-  let exportText = "";
-  exportText += `字幕\n`;
-  exportText += `${"=".repeat(60)}\n\n`;
-  exportText += `标题：${currentVideoTitle || "未知"}\n`;
-  exportText += `UP 主：${currentChannelName || "未知"}\n`;
-  exportText += `链接：${videoUrl}\n`;
-  exportText += `\n${"—".repeat(60)}\n\n`;
+  const srt = [...currentTranscript]
+    .filter((entry) => String(entry?.text || "").trim())
+    .sort((a, b) => Number(a.start) - Number(b.start))
+    .map((entry, index) => {
+      const start = Math.max(0, Number(entry.start) || 0);
+      const duration = Math.max(0.001, Number(entry.duration) || 0);
+      return `${index + 1}\n${formatSrtTime(start)} --> ${formatSrtTime(
+        start + duration,
+      )}\n${String(entry.text).trim()}\n`;
+    })
+    .join("\n");
 
-  if (currentVideoDescription) {
-    exportText += `简介：\n${currentVideoDescription}\n`;
-    exportText += `\n${"—".repeat(60)}\n\n`;
-  }
-
-  exportText += `字幕：\n\n${transcriptContent}\n`;
-  exportText += `\n${"—".repeat(60)}\n`;
-  exportText += `由 Bilibili Digest 导出\n`;
-
-  
+  downloadTextFile(
+    srt,
+    `${sanitizeFilename(currentVideoTitle || currentBvid)}.srt`,
+    "application/x-subrip;charset=utf-8",
+  );
 }
 
 // ============================================================
@@ -1473,6 +1822,11 @@ function showState(state) {
   if (state !== "results") {
     stopPlaybackTracking();
   }
+  const cancelAsrBtn = document.getElementById("cancelAsrBtn");
+  if (cancelAsrBtn) {
+    cancelAsrBtn.style.display =
+      state === "loading" && activeAsrJobId ? "inline-block" : "none";
+  }
 }
 
 function updateLoading(title, subtitle) {
@@ -1482,18 +1836,24 @@ function updateLoading(title, subtitle) {
 
 function showError(title, message) {
   errorAction = null;
+  errorSecondaryAction = null;
   showState("error");
   document.getElementById("errorTitle").textContent = title;
   document.getElementById("errorMessage").textContent = message;
   document.getElementById("errorBtn").textContent = "重试";
+  const secondary = document.getElementById("errorSecondaryBtn");
+  if (secondary) secondary.style.display = "none";
 }
 
 function showConfigError(configStatus) {
+  errorSecondaryAction = null;
   showState("error");
   document.getElementById("errorTitle").textContent = "缺少 API 密钥";
   document.getElementById("errorMessage").textContent =
     "请先在 Bilibili Digest 设置中添加 DeepSeek API 密钥。";
   document.getElementById("errorBtn").textContent = "打开设置";
+  const secondary = document.getElementById("errorSecondaryBtn");
+  if (secondary) secondary.style.display = "none";
   errorAction = () => chrome.runtime.sendMessage({ action: "openOptions" });
 }
 
@@ -1727,21 +2087,22 @@ async function copyToClipboardWithFeedback(text, buttonId) {
   }
 }
 
-function downloadTextFile(text, filename) {
-  const blob = new Blob([text], { type: "text/plain" });
+function downloadTextFile(text, filename, type = "text/plain;charset=utf-8") {
+  const blob = new Blob([text], { type });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function sanitizeFilename(str) {
-  return (str || "untitled")
-    .replace(/[^\w\s-]/g, "")
+  return String(str || "untitled")
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "")
     .replace(/\s+/g, "-")
-    .substring(0, 50)
+    .replace(/-+/g, "-")
+    .substring(0, 80)
     .toLowerCase();
 }
 
@@ -1942,8 +2303,14 @@ async function saveToCache(videoId) {
         currentTranscriptTimestamped ?? existing.transcriptTimestamped ?? null,
       transcriptLanguage:
         currentTranscriptLanguage ?? existing.transcriptLanguage ?? null,
+      transcriptSource:
+        currentTranscriptSource || existing.transcriptSource || "bilibili",
       videoTitle: currentVideoTitle || existing.videoTitle || "",
       channelName: currentChannelName || existing.channelName || "",
+      videoDescription:
+        currentVideoDescription || existing.videoDescription || "",
+      videoDuration:
+        currentVideoDuration || existing.videoDuration || 0,
       paragraphCache: paragraphCacheForVideo,
       timestamp: Date.now(),
     };
@@ -1975,8 +2342,12 @@ async function evictOldCacheEntries(maxEntries) {
       k.startsWith("digest_"),
     );
     const THIRTY_DAYS = 30 * 24 * 60 * 60 * 1000;
-    const expired = digestKeys.filter((key) => {
-      const timestamp = Number(allData[key]?.timestamp) || 0;
+    const cacheKeys = Object.keys(allData).filter(
+      (key) => key.startsWith("digest_") || key.startsWith("asr_"),
+    );
+    const expired = cacheKeys.filter((key) => {
+      const timestamp =
+        Number(allData[key]?.timestamp || allData[key]?.updatedAt) || 0;
       return Date.now() - timestamp > THIRTY_DAYS;
     });
     if (expired.length) {
@@ -1996,8 +2367,14 @@ async function evictOldCacheEntries(maxEntries) {
       .slice(0, sorted.length - maxEntries)
       .map((e) => e.key);
     if (toRemove.length > 0) {
-      await chrome.storage.local.remove(toRemove);
-      debugLog(`[Bilibili Digest] Evicted ${toRemove.length} old cache entries`);
+      const companionKeys = toRemove
+        .map((digestKey) => digestKey.replace(/^digest_/, "asr_"))
+        .filter((key) => allData[key]);
+      const keysToRemove = [...new Set([...toRemove, ...companionKeys])];
+      await chrome.storage.local.remove(keysToRemove);
+      debugLog(
+        `[Bilibili Digest] Evicted ${keysToRemove.length} old cache entries`,
+      );
     }
   } catch (error) {
     console.error("Cache eviction error:", error);
@@ -2323,13 +2700,6 @@ function onContentAreaScroll() {
 // TRANSCRIPT MODE UI — Original / Chinese / aligned bilingual
 // ============================================================
 
-function getOriginalTranscriptLabel() {
-  const language = String(currentTranscriptLanguage || "").trim();
-  return /^[A-Za-z0-9-]{1,20}$/.test(language)
-    ? `原文 (${language})`
-    : "原文";
-}
-
 /**
  * Translation target is the "opposite" of the source subtitles: Chinese
  * sources translate to English, English sources to Simplified Chinese.
@@ -2337,6 +2707,41 @@ function getOriginalTranscriptLabel() {
 function getTranslationTargetLanguage() {
   const source = String(currentTranscriptLanguage || "").toLowerCase();
   return /^zh/.test(source) ? "en" : "zh";
+}
+
+function getLanguageDisplayName(language) {
+  const normalized = String(language || "").toLowerCase();
+  if (/^zh/.test(normalized)) return "中文";
+  if (/^en/.test(normalized)) return "英文";
+  if (/^ja/.test(normalized)) return "日文";
+  if (/^ko/.test(normalized)) return "韩文";
+  if (/^ru/.test(normalized)) return "俄文";
+  if (/^ar/.test(normalized)) return "阿拉伯文";
+  return "原文";
+}
+
+function applyTranscriptModeLabels() {
+  const sourceLabel = getLanguageDisplayName(currentTranscriptLanguage);
+  const targetLabel = getLanguageDisplayName(
+    getTranslationTargetLanguage(),
+  );
+  const labels = {
+    original: sourceLabel,
+    translated: targetLabel,
+    bilingual: "双语",
+  };
+
+  document.querySelectorAll(".transcript-mode-btn").forEach((button) => {
+    const mode = button.dataset.transcriptMode;
+    if (labels[mode]) button.textContent = labels[mode];
+  });
+  const control = document.getElementById("transcriptModeControl");
+  if (control) {
+    control.setAttribute(
+      "aria-label",
+      `${sourceLabel}、${targetLabel}或双语字幕`,
+    );
+  }
 }
 
 function getActiveTranscriptSegments() {
@@ -2396,6 +2801,7 @@ function renderTranscriptSegmentContent(segment, mode, translated, error) {
 function renderTranscriptModeRows(segments, mode) {
   const transcriptList = document.getElementById("transcriptList");
   if (!transcriptList) return [];
+  applyTranscriptModeLabels();
   transcriptList.innerHTML = "";
 
   const existingBadge = document.getElementById("transcriptSourceBadge");
@@ -2403,12 +2809,25 @@ function renderTranscriptModeRows(segments, mode) {
   const badge = document.createElement("div");
   badge.id = "transcriptSourceBadge";
   badge.className = "transcript-source-badge";
-  const originalLabel = getOriginalTranscriptLabel();
+  const sourceLabel =
+    currentTranscriptSource === "deepseek-asr"
+      ? "DeepSeek 语音识别"
+      : "来自视频字幕";
+  const sourceLanguageLabel = getLanguageDisplayName(
+    currentTranscriptLanguage,
+  );
+  const targetLanguageLabel = getLanguageDisplayName(
+    getTranslationTargetLanguage(),
+  );
   const modeLabel =
     mode === "bilingual"
-      ? `${originalLabel} + 译文`
-      : `译文 · 由 ${originalLabel} 翻译`;
-  badge.innerHTML = `<span class="source-dot source-dot--subs"></span> 来自视频字幕 · ${modeLabel}`;
+      ? `${sourceLanguageLabel} + ${targetLanguageLabel}`
+      : `${targetLanguageLabel} · 由${sourceLanguageLabel}翻译`;
+  const sourceDot =
+    currentTranscriptSource === "deepseek-asr"
+      ? "source-dot--ai"
+      : "source-dot--subs";
+  badge.innerHTML = `<span class="source-dot ${sourceDot}"></span> ${sourceLabel} · ${modeLabel}`;
   transcriptList.parentElement.insertBefore(badge, transcriptList);
 
   const rows = [];

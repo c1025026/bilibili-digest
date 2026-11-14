@@ -67,6 +67,14 @@
           <div class="loading-subtext" id="loadingSubtext">
             正在提取视频字幕…
           </div>
+          <button
+            class="loading-cancel-btn"
+            id="cancelAsrBtn"
+            type="button"
+            style="display: none"
+          >
+            取消语音识别
+          </button>
         </div>
       </div>
 
@@ -78,7 +86,17 @@
           <div class="error-message" id="errorMessage">
             出了点问题。
           </div>
-          <button class="error-btn" id="errorBtn">重试</button>
+          <div class="error-actions">
+            <button class="error-btn" id="errorBtn">重试</button>
+            <button
+              class="error-secondary-btn"
+              id="errorSecondaryBtn"
+              type="button"
+              style="display: none"
+            >
+              取消
+            </button>
+          </div>
         </div>
       </div>
 
@@ -125,8 +143,12 @@
               </div>
               <div class="transcript-actions">
                 <button class="enhance-btn" id="copyTranscriptBtn">复制</button>
-                <button class="enhance-btn" id="exportTranscriptBtn">
-                  导出
+                <button
+                  class="enhance-btn"
+                  id="exportTranscriptBtn"
+                  title="导出带时间戳的 SRT 字幕文件"
+                >
+                  导出 SRT
                 </button>
               </div>
             </div>
@@ -263,6 +285,7 @@
     </button>
 
     <script src="settings.js"></script>
+    <script src="asr-core.js"></script>
     <script src="sidepanel.js"></script>
   </body>
 </html>

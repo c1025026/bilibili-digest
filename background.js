@@ -13,7 +13,7 @@
 
 // Import safe defaults and validation helpers. Secret keys live in
 // chrome.storage.local and are never part of the extension source.
-importScripts("settings.js");
+importScripts("settings.js", "asr-core.js");
 
 const DEBUG = false;
 const AI_PROVIDER_IDLE_TIMEOUT_MS = 50_000;
@@ -42,6 +42,40 @@ const STRUCTURE_TITLE_MODE_RULES = Object.freeze({
 const debugLog = (...args) => {
   if (DEBUG) console.log(...args);
 };
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15_000) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）。`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+function withTimeout(promise, timeoutMs, message) {
+  return new Promise((resolve, reject) => {
+    const timeoutId = setTimeout(
+      () => reject(new Error(message)),
+      timeoutMs,
+    );
+    Promise.resolve(promise).then(
+      (value) => {
+        clearTimeout(timeoutId);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timeoutId);
+        reject(error);
+      },
+    );
+  });
+}
 
 // Prevent the Bilibili content script from reading API keys or cached data.
 // Side panel, options, and service-worker contexts remain trusted.
@@ -355,12 +389,90 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
  * This is like a switchboard — different "actions" trigger different handlers.
  */
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.target === "background") {
+    const offscreenUrl = chrome.runtime.getURL("offscreen.html");
+    if (!sender.url || sender.url !== offscreenUrl) {
+      sendResponse({ success: false, error: "UNTRUSTED_ASR_WORKER" });
+      return false;
+    }
+    if (message.action === "asrWorkerGetConfig") {
+      getSettings()
+        .then((settings) =>
+          sendResponse({
+            success: true,
+            aiApiKey: settings.aiApiKey,
+            asrEnabled: settings.asrEnabled !== false,
+          }),
+        )
+        .catch((error) =>
+          sendResponse({ success: false, error: error.message }),
+        );
+      return true;
+    }
+    if (message.action === "asrWorkerPersist") {
+      persistAsrWorkerState(message.jobId, message.state)
+        .then(() => sendResponse({ success: true }))
+        .catch((error) =>
+          sendResponse({ success: false, error: error.message }),
+        );
+      return true;
+    }
+    if (message.action === "asrWorkerPersistTranscript") {
+      persistAsrWorkerTranscript(message)
+        .then(() => sendResponse({ success: true }))
+        .catch((error) =>
+          sendResponse({ success: false, error: error.message }),
+        );
+      return true;
+    }
+  }
+
   // We need to return true to indicate we'll respond asynchronously
   if (message.action === "fetchTranscript") {
     handleFetchTranscript(message.bvid, message.p)
       .then(sendResponse)
       .catch((err) => sendResponse({ error: err.message }));
     return true; // Keep the message channel open for async response
+  }
+
+  if (message.action === "startAudioTranscription") {
+    handleStartAudioTranscription(message.bvid, message.p)
+      .then(sendResponse)
+      .catch((err) =>
+        sendResponse({
+          success: false,
+          error: "ASR_START_FAILED",
+          message: err.message,
+        }),
+      );
+    return true;
+  }
+
+  if (message.action === "getAsrPricing") {
+    getAsrPricing(Boolean(message.forceRefresh))
+      .then(sendResponse)
+      .catch((err) =>
+        sendResponse({ success: false, error: err.message }),
+      );
+    return true;
+  }
+
+  if (message.action === "getAsrStatus") {
+    getAsrStatus(message.bvid, message.p)
+      .then(sendResponse)
+      .catch((err) =>
+        sendResponse({ success: false, error: err.message }),
+      );
+    return true;
+  }
+
+  if (message.action === "cancelAudioTranscription") {
+    cancelAudioTranscription(message.bvid, message.p)
+      .then(sendResponse)
+      .catch((err) =>
+        sendResponse({ success: false, error: err.message }),
+      );
+    return true;
   }
 
   if (message.action === "analyzeTranscript") {
@@ -464,6 +576,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then((settings) =>
         sendResponse({
           hasAiKey: !!settings.aiApiKey,
+          asrEnabled: settings.asrEnabled !== false,
         }),
       )
       .catch((error) => sendResponse({ error: error.message }));
@@ -597,8 +710,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // ============================================================
 
 const BILIBILI_SUBTITLE_API = "https://api.bilibili.com/x/player/wbi/v2";
+const BILIBILI_PLAYURL_API = "https://api.bilibili.com/x/player/wbi/playurl";
 const BILIBILI_VIEW_API = "https://api.bilibili.com/x/web-interface/view";
 const BILIBILI_NAV_API = "https://api.bilibili.com/x/web-interface/nav";
+const DEEPSEEK_PRICING_URL =
+  "https://api-docs.deepseek.com/zh-cn/quick_start/pricing.md";
+const ASR_PRICING_CACHE_KEY = "ytd_asr_pricing_cny";
+const ASR_PRICING_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
 /**
  * Bilibili's public WBI signing mixin-key permutation table.
@@ -724,7 +842,11 @@ async function getWbiMixinKey() {
   ) {
     return wbiKeyCache.mixinKey;
   }
-  const response = await fetch(BILIBILI_NAV_API, { credentials: "include" });
+  const response = await fetchWithTimeout(
+    BILIBILI_NAV_API,
+    { credentials: "include" },
+    12_000,
+  );
   if (!response.ok) {
     throw new Error(`Bilibili WBI key request failed: ${response.status}`);
   }
@@ -749,9 +871,10 @@ async function getBilibiliVideoMeta(bvid) {
   const cached = bilibiliVideoMetaCache.get(bvid);
   if (cached) return cached;
 
-  const response = await fetch(
+  const response = await fetchWithTimeout(
     `${BILIBILI_VIEW_API}?bvid=${encodeURIComponent(bvid)}`,
     { credentials: "include" },
+    12_000,
   );
   if (!response.ok) {
     throw new Error(`Bilibili video info request failed: ${response.status}`);
@@ -974,6 +1097,522 @@ async function handleFetchTranscript(bvid, p) {
       error: error.message || "Failed to fetch transcript",
     };
   }
+}
+
+function fallbackAsrPricing() {
+  return {
+    currency: "CNY",
+    listPerAudioHourCny: YTD_ASR.LIST_PRICE_PER_AUDIO_HOUR_CNY,
+    limitedPerAudioHourCny:
+      YTD_ASR.LIMITED_PRICE_PER_AUDIO_HOUR_CNY,
+  };
+}
+
+async function persistAsrWorkerState(jobId, state) {
+  if (
+    typeof jobId !== "string" ||
+    !/^BV[0-9A-Za-z]{8,12}_p[1-9][0-9]*$/.test(jobId) ||
+    !state ||
+    typeof state !== "object" ||
+    state.jobId !== jobId
+  ) {
+    throw new Error("Invalid ASR worker state.");
+  }
+  await chrome.storage.local.set({
+    [`asr_${jobId}`]: {
+      ...state,
+      jobId,
+      videoId: jobId,
+      updatedAt: Date.now(),
+    },
+  });
+}
+
+async function persistAsrWorkerTranscript(message) {
+  if (
+    typeof message.jobId !== "string" ||
+    typeof message.videoId !== "string" ||
+    message.jobId !== message.videoId ||
+    !Array.isArray(message.transcript) ||
+    !message.transcript.length
+  ) {
+    throw new Error("Invalid ASR transcript payload.");
+  }
+
+  const digestKey = `digest_${message.videoId}`;
+  const stored = await chrome.storage.local.get(digestKey);
+  const existing = stored[digestKey] || {};
+  await chrome.storage.local.set({
+    [digestKey]: {
+      ...existing,
+      analysis: null,
+      transcript: message.transcript,
+      transcriptText: String(message.transcriptText || ""),
+      transcriptTimestamped: String(
+        message.transcriptTimestamped || "",
+      ),
+      transcriptLanguage: message.transcriptLanguage || null,
+      transcriptSource: "deepseek-asr",
+      videoTitle: message.videoTitle || existing.videoTitle || "",
+      channelName: message.channelName || existing.channelName || "",
+      videoDescription:
+        message.videoDescription || existing.videoDescription || "",
+      videoDuration:
+        Number(message.duration) || existing.videoDuration || 0,
+      paragraphCache: {},
+      timestamp: Date.now(),
+    },
+  });
+}
+
+async function getAsrPricing(forceRefresh = false) {
+  const stored = await chrome.storage.local.get(ASR_PRICING_CACHE_KEY);
+  const cached = stored[ASR_PRICING_CACHE_KEY];
+  const cacheIsFresh =
+    cached &&
+    Number(cached.listPerAudioHourCny) > 0 &&
+    Number(cached.limitedPerAudioHourCny) > 0 &&
+    Date.now() - Number(cached.fetchedAt || 0) < ASR_PRICING_CACHE_TTL_MS;
+  if (cacheIsFresh && !forceRefresh) {
+    return { success: true, ...cached, source: "cache", stale: false };
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const response = await fetch(DEEPSEEK_PRICING_URL, {
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`DeepSeek pricing request failed: ${response.status}`);
+    }
+    const pricing = YTD_ASR.parsePricingMarkdown(await response.text());
+    if (!pricing) {
+      throw new Error("DeepSeek pricing page did not contain ASR prices.");
+    }
+    const live = {
+      ...pricing,
+      fetchedAt: Date.now(),
+      source: "live",
+      stale: false,
+    };
+    await chrome.storage.local.set({ [ASR_PRICING_CACHE_KEY]: live });
+    return { success: true, ...live };
+  } catch (error) {
+    if (
+      cached &&
+      Number(cached.listPerAudioHourCny) > 0 &&
+      Number(cached.limitedPerAudioHourCny) > 0
+    ) {
+      return {
+        success: true,
+        ...cached,
+        source: "cache",
+        stale: true,
+        message: error.message,
+      };
+    }
+    return {
+      success: false,
+      ...fallbackAsrPricing(),
+      fetchedAt: 0,
+      source: "fallback",
+      stale: true,
+      message: error.message,
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+/**
+ * Chooses a conventional AAC DASH audio track. Bilibili may also return
+ * high-resolution FLAC or Dolby tracks, which are unnecessarily large and not
+ * decoded by the WebCodecs path used for speech recognition.
+ */
+function pickBilibiliAudioTrack(dash) {
+  const audioTracks = Array.isArray(dash?.audio) ? dash.audio : [];
+  const candidates = audioTracks.filter((track) => {
+    const url = track?.baseUrl || track?.base_url;
+    return typeof url === "string" && url.length > 0;
+  });
+  if (!candidates.length) return null;
+
+  const aacTracks = candidates.filter((track) =>
+    /mp4a/i.test(`${track.codecs || ""} ${track.mimeType || ""}`),
+  );
+  const usable = aacTracks.length ? aacTracks : candidates;
+  return [...usable].sort((a, b) => {
+    const idDifference = (Number(a.id) || 0) - (Number(b.id) || 0);
+    if (idDifference) return idDifference;
+    return (Number(a.bandwidth) || 0) - (Number(b.bandwidth) || 0);
+  })[0];
+}
+
+async function getBilibiliAudioSource(bvid, cid) {
+  const mixinKey = await getWbiMixinKey();
+  const signed = signWbiWithKey(
+    {
+      bvid,
+      cid,
+      fnval: 16,
+      fnver: 0,
+      fourk: 1,
+    },
+    mixinKey,
+  );
+  const query = Object.keys(signed)
+    .sort()
+    .map(
+      (key) => `${encodeURIComponent(key)}=${encodeURIComponent(signed[key])}`,
+    )
+    .join("&");
+  const response = await fetchWithTimeout(
+    `${BILIBILI_PLAYURL_API}?${query}`,
+    { credentials: "include" },
+    15_000,
+  );
+  if (!response.ok) {
+    throw new Error(`Bilibili audio request failed: ${response.status}`);
+  }
+
+  const data = await response.json();
+  if (data.code === -101 || data.code === -352) {
+    const error = new Error("请先登录 B 站账号，然后再进行语音识别。");
+    error.code = "NEED_LOGIN";
+    throw error;
+  }
+  if (data.code !== 0 || !data.data) {
+    throw new Error(data.message || `Bilibili playurl error: ${data.code}`);
+  }
+
+  const track = pickBilibiliAudioTrack(data.data.dash);
+  if (!track) {
+    const error = new Error("无法从该视频获取可识别的音频流。");
+    error.code = "NO_AUDIO_STREAM";
+    throw error;
+  }
+  return {
+    url: track.baseUrl || track.base_url,
+    backupUrls: Array.isArray(track.backupUrl)
+      ? track.backupUrl
+      : Array.isArray(track.backup_url)
+        ? track.backup_url
+        : [],
+    codec: track.codecs || "",
+    bandwidth: Number(track.bandwidth) || 0,
+  };
+}
+
+let offscreenCreationPromise = null;
+
+function broadcastAsrStage(videoId, stage, detail) {
+  chrome.runtime
+    .sendMessage({
+      action: "asrProgress",
+      jobId: videoId,
+      state: {
+        jobId: videoId,
+        status: "running",
+        stage,
+        detail,
+        completedCount: 0,
+        totalChunks: 0,
+      },
+    })
+    .catch(() => {});
+}
+
+async function ensureOffscreenDocument() {
+  const contexts = await chrome.runtime.getContexts({
+    contextTypes: ["OFFSCREEN_DOCUMENT"],
+  });
+  if (contexts.length) return;
+  if (offscreenCreationPromise) return offscreenCreationPromise;
+
+  offscreenCreationPromise = chrome.offscreen
+    .createDocument({
+      url: "offscreen.html",
+      reasons: ["BLOBS"],
+      justification:
+        "Decode and split Bilibili audio into WAV chunks for DeepSeek speech recognition.",
+    })
+    .catch((error) => {
+      if (/single offscreen/i.test(error?.message || "")) return;
+      throw error;
+    })
+    .finally(() => {
+      offscreenCreationPromise = null;
+    });
+  return offscreenCreationPromise;
+}
+
+async function restartOffscreenDocument() {
+  await chrome.offscreen.closeDocument().catch(() => {});
+  offscreenCreationPromise = null;
+  await withTimeout(
+    ensureOffscreenDocument(),
+    12_000,
+    "重启音频处理器超时，请刷新扩展后重试。",
+  );
+}
+
+async function sendOffscreenMessage(message) {
+  let lastError;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      return await withTimeout(
+        chrome.runtime.sendMessage({
+          ...message,
+          target: "offscreen",
+        }),
+        3_000,
+        "音频处理器没有响应。",
+      );
+    } catch (error) {
+      lastError = error;
+      await new Promise((resolve) => setTimeout(resolve, 100 + attempt * 100));
+    }
+  }
+  throw lastError || new Error("语音识别后台页面没有响应。");
+}
+
+async function startOffscreenAsrJob(job) {
+  const message = { action: "startAsrJob", job };
+  try {
+    return await sendOffscreenMessage(message);
+  } catch (firstError) {
+    console.warn(
+      "[Bilibili Digest BG] Restarting unresponsive ASR worker:",
+      firstError,
+    );
+    await restartOffscreenDocument();
+    return sendOffscreenMessage(message);
+  }
+}
+
+function asrStorageKey(bvid, p) {
+  return `asr_${YTD_SETTINGS.videoKey(bvid, p)}`;
+}
+
+async function getAsrStatus(bvid, p) {
+  const key = asrStorageKey(bvid, p);
+  const stored = await chrome.storage.local.get(key);
+  return {
+    success: true,
+    jobId: YTD_SETTINGS.videoKey(bvid, p),
+    state: stored[key] || null,
+  };
+}
+
+async function cancelAudioTranscription(bvid, p) {
+  const jobId = YTD_SETTINGS.videoKey(bvid, p);
+  const key = `asr_${jobId}`;
+  try {
+    await ensureOffscreenDocument();
+    await sendOffscreenMessage({ action: "cancelAsrJob", jobId });
+  } catch (error) {
+    console.warn("[Bilibili Digest BG] ASR cancel message failed:", error);
+  }
+
+  const stored = await chrome.storage.local.get(key);
+  const current = stored[key];
+  if (current && current.status === "running") {
+    await chrome.storage.local.set({
+      [key]: {
+        ...current,
+        status: "cancelled",
+        stage: "cancelled",
+        updatedAt: Date.now(),
+      },
+    });
+  }
+  return { success: true };
+}
+
+/**
+ * Starts or resumes a durable ASR job. The service worker only prepares the
+ * job and hands it to the offscreen document; the offscreen document owns the
+ * long-running decode/upload loop and checkpoints each completed audio chunk.
+ */
+async function handleStartAudioTranscription(bvid, p) {
+  const settings = await getSettings();
+  if (!YTD_ASR.asrIsEnabled(settings)) {
+    return {
+      success: false,
+      error: "ASR_DISABLED",
+      message: "语音识别字幕已在设置中关闭。",
+    };
+  }
+  if (!settings.aiApiKey) {
+    return {
+      success: false,
+      error: "NO_AI_KEY",
+      message: "请先在设置中填写 DeepSeek API 密钥。",
+    };
+  }
+
+  const part = Number(p) || 1;
+  const jobId = YTD_SETTINGS.videoKey(bvid, part);
+  broadcastAsrStage(jobId, "metadata", "正在读取视频信息…");
+  const meta = await getBilibiliVideoMeta(bvid);
+  const page = meta.pages[part - 1] || meta.pages[0];
+  if (!page || !page.cid) {
+    return {
+      success: false,
+      error: "NO_VIDEO",
+      message: "无法解析该视频的分P信息。",
+    };
+  }
+
+  const key = `asr_${jobId}`;
+  const stored = await chrome.storage.local.get(key);
+  const previous = stored[key];
+  if (
+    previous?.status === "completed" &&
+    Number(previous.cid) === page.cid
+  ) {
+    return {
+      success: true,
+      jobId,
+      status: "completed",
+      state: previous,
+    };
+  }
+
+  const duration = Number(page.duration) || Number(meta.duration) || 0;
+  const sameVideoProgress =
+    previous && Number(previous.cid) === page.cid
+      ? {
+          chunks: Array.isArray(previous.chunks) ? previous.chunks : [],
+          completedChunks:
+            previous.completedChunks &&
+            typeof previous.completedChunks === "object"
+              ? previous.completedChunks
+              : {},
+          completedCount: Number(previous.completedCount) || 0,
+        }
+      : { chunks: [], completedChunks: {}, completedCount: 0 };
+  const pricing = await getAsrPricing();
+  const estimate = YTD_ASR.estimate(duration, pricing);
+  const job = {
+    jobId,
+    videoId: jobId,
+    bvid,
+    p: part,
+    cid: page.cid,
+    videoTitle: meta.title,
+    channelName: meta.ownerName,
+    videoDescription: meta.description,
+    duration,
+    totalChunks: estimate.requestCount,
+    estimate,
+    status: "running",
+    stage: "audio-source",
+    completedCount: sameVideoProgress.completedCount,
+    completedChunks: sameVideoProgress.completedChunks,
+    chunks: sameVideoProgress.chunks,
+    createdAt: previous?.createdAt || Date.now(),
+    updatedAt: Date.now(),
+  };
+  await chrome.storage.local.set({ [key]: job });
+  broadcastAsrStage(jobId, "audio-source", "正在获取视频音频…");
+
+  let audio;
+  try {
+    audio = await getBilibiliAudioSource(bvid, page.cid);
+  } catch (error) {
+    const failed = {
+      ...job,
+      status: "error",
+      stage: "error",
+      error: error.message || String(error),
+      updatedAt: Date.now(),
+    };
+    await chrome.storage.local.set({ [key]: failed });
+    return {
+      success: false,
+      error: "ASR_AUDIO_SOURCE_FAILED",
+      message: failed.error,
+      state: failed,
+    };
+  }
+
+  job.stage = "starting";
+  job.updatedAt = Date.now();
+  await chrome.storage.local.set({ [key]: job });
+  broadcastAsrStage(jobId, "starting", "正在启动音频处理器…");
+
+  try {
+    await withTimeout(
+      ensureOffscreenDocument(),
+      12_000,
+      "启动音频处理器超时，请刷新扩展后重试。",
+    );
+  } catch (error) {
+    const failed = {
+      ...job,
+      status: "error",
+      stage: "error",
+      error: error.message || String(error),
+      updatedAt: Date.now(),
+    };
+    await chrome.storage.local.set({ [key]: failed });
+    return {
+      success: false,
+      error: "ASR_OFFSCREEN_TIMEOUT",
+      message: failed.error,
+      state: failed,
+    };
+  }
+
+  let offscreenResult;
+  try {
+    offscreenResult = await startOffscreenAsrJob({
+      ...job,
+      audioUrl: audio.url,
+      backupAudioUrls: audio.backupUrls,
+      audioCodec: audio.codec,
+    });
+  } catch (error) {
+    const failed = {
+      ...job,
+      status: "error",
+      stage: "error",
+      error: error.message || String(error),
+      updatedAt: Date.now(),
+    };
+    await chrome.storage.local.set({ [key]: failed });
+    return {
+      success: false,
+      error: "ASR_OFFSCREEN_FAILED",
+      message: failed.error,
+      state: failed,
+    };
+  }
+
+  if (!offscreenResult?.success) {
+    const failed = {
+      ...job,
+      status: "error",
+      stage: "error",
+      error:
+        offscreenResult?.message ||
+        offscreenResult?.error ||
+        "语音识别任务启动失败。",
+      updatedAt: Date.now(),
+    };
+    await chrome.storage.local.set({ [key]: failed });
+    return {
+      success: false,
+      error: offscreenResult?.error || "ASR_START_FAILED",
+      message: failed.error,
+      state: failed,
+    };
+  }
+
+  return { success: true, jobId, status: "running", estimate };
 }
 
 // ============================================================

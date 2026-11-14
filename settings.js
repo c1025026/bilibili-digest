@@ -11,6 +11,7 @@ var YTD_SETTINGS = (() => {
     aiApiKey: "",
     aiBaseUrl: "https://api.deepseek.com",
     aiModel: "deepseek-v4-flash",
+    asrEnabled: true,
   });
 
   // Sidebar-only preference, stored per video under STRUCTURE_TITLE_MODES_KEY
@@ -36,6 +37,7 @@ var YTD_SETTINGS = (() => {
           : "",
       aiBaseUrl: DEFAULTS.aiBaseUrl,
       aiModel: DEFAULTS.aiModel,
+      asrEnabled: input.asrEnabled !== false,
     };
   }
 
@@ -52,6 +54,10 @@ var YTD_SETTINGS = (() => {
 
   function chatCompletionsUrl() {
     return `${DEFAULTS.aiBaseUrl}/chat/completions`;
+  }
+
+  function asrUrl() {
+    return `${DEFAULTS.aiBaseUrl}/v1/tools/asr`;
   }
 
   /**
@@ -128,6 +134,7 @@ var YTD_SETTINGS = (() => {
     normalizeStructureTitleMode,
     migrateLegacyCustom,
     chatCompletionsUrl,
+    asrUrl,
     isBilibiliVideoUrl,
     extractBvid,
     extractPart,
